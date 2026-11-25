@@ -1,0 +1,20 @@
+[wireguard]
+name = "default"
+private_key = "REPLACE_WITH_CLIENT_PRIVATE_KEY_BASE64"
+peer_public_key = "REPLACE_WITH_SERVER_PUBLIC_KEY_BASE64"
+preshared_key = ""                      # Optional; leave empty to disable
+endpoint = "your.ddns.com:51820"        # Remote WireGuard UDP endpoint (host:port) for direct mode
+address = "10.0.0.2"                    # Local tunnel IPv4 address
+netmask = "255.255.255.0"
+mtu = 1280
+persistent_keepalive = 25
+allowed_ips = ["192.168.1.0/24", "10.0.0.0/24"]
+dns = []                                # Optional DNS servers
+
+[wstunnel]
+enabled = false                         # Enable WebSocket tunneling (toggleable from the menu bar)
+server_url = "wss://your.ddns.com:8443" # Remote wstunnel server URL (ws://, wss://, http://, https://, wts://)
+path_prefix = "MySecretPath2026"        # HTTP Upgrade path prefix (--http-upgrade-path-prefix)
+remote_wg_addr = "127.0.0.1:51820"      # Remote WireGuard forward target (127.0.0.1:51820 on same host, or internal host:port)
+ping_frequency_sec = 20                 # WebSocket ping keepalive interval in seconds
+tls_verify_certificate = false          # Verify server TLS certificate (keep false for self-signed certs)

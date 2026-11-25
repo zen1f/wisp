@@ -1,0 +1,18 @@
+# Standard WireGuard configuration example (importable via Wisp menu bar -> WireGuard Profiles -> Import .conf...)
+# Optional wstunnel v11 extension comments recognized automatically on import:
+# wstunnel_url = wss://your.ddns.com:8443
+# wstunnel_prefix = MySecretPath2026
+# wstunnel_remote_addr = 127.0.0.1:51820
+# wstunnel_enabled = false
+
+[Interface]
+PrivateKey = REPLACE_WITH_CLIENT_PRIVATE_KEY_BASE64
+Address = 10.0.0.2/24
+MTU = 1280
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY_BASE64
+Endpoint = your.ddns.com:51820
+AllowedIPs = 192.168.1.0/24, 10.0.0.0/24
+PersistentKeepalive = 25
