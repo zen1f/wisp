@@ -72,11 +72,9 @@ impl RouteTable for WindowsRouteTable {
 fn ipv4_sockaddr(ip: Ipv4Addr) -> SOCKADDR_INET {
     // SAFETY: zero-initializing C union `SOCKADDR_INET` and setting `Ipv4` fields is valid
     let mut addr: SOCKADDR_INET = unsafe { mem::zeroed() };
-    unsafe {
-        addr.si_family = AF_INET;
-        addr.Ipv4.sin_family = AF_INET;
-        addr.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
-    }
+    addr.si_family = AF_INET;
+    addr.Ipv4.sin_family = AF_INET;
+    addr.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
     addr
 }
 

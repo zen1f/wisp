@@ -45,11 +45,7 @@ impl GeneralTab {
                 paint_left_centered_text(ui, label_rect, msg.label_language, SystemFontBundle::medium(12.0), theme.palette.text);
                 ui.add_space(FORM_COL_GAP);
 
-                let options = [
-                    (Language::Auto, msg.lang_auto),
-                    (Language::ZhCn, msg.lang_zh_cn),
-                    (Language::En, msg.lang_en),
-                ];
+                let options = [(Language::Auto, msg.lang_auto), (Language::ZhCn, msg.lang_zh_cn), (Language::En, msg.lang_en)];
                 language_changed = SegmentedControl::new(&options).show(ui, theme, &mut self.language);
             });
 

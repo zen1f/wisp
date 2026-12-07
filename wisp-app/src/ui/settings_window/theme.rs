@@ -409,10 +409,7 @@ fn paint_centered(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32)
 }
 
 fn farthest_corner(rect: Rect, origin: egui::Pos2) -> f32 {
-    [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()]
-        .into_iter()
-        .map(|corner| corner.distance(origin))
-        .fold(0.0, f32::max)
+    [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].into_iter().map(|corner| corner.distance(origin)).fold(0.0, f32::max)
 }
 
 fn paint_radial(painter: &egui::Painter, origin: egui::Pos2, radius: f32, color: Color32) {

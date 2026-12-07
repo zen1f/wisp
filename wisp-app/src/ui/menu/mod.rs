@@ -79,12 +79,8 @@ impl MenuBar {
         let settings_submenu = Submenu::new(msg.menu_settings, true);
         let tunnel_settings_entry = MenuItem::new(msg.menu_tunnel_settings, true, None);
         let general_settings_entry = MenuItem::new(msg.menu_general_settings, true, None);
-        settings_submenu
-            .append(&general_settings_entry)
-            .context("failed to append general settings menu item")?;
-        settings_submenu
-            .append(&tunnel_settings_entry)
-            .context("failed to append tunnel settings menu item")?;
+        settings_submenu.append(&general_settings_entry).context("failed to append general settings menu item")?;
+        settings_submenu.append(&tunnel_settings_entry).context("failed to append tunnel settings menu item")?;
         menu.append(&settings_submenu).context("failed to append settings submenu")?;
         log.mount(&menu, msg)?;
         daemon.mount(&menu, msg)?;

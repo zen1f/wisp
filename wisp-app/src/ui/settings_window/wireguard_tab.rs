@@ -164,9 +164,7 @@ impl WireGuardTab {
         let mut clicked_profile = None;
 
         let selected_name = self.selected.clone();
-        let can_delete = selected_name
-            .as_deref()
-            .is_some_and(|n| !self.running.contains(n) && !self.busy.contains_key(n));
+        let can_delete = selected_name.as_deref().is_some_and(|n| !self.running.contains(n) && !self.busy.contains_key(n));
         let profile_count = self.profiles.len();
 
         theme.card_frame(Margin::ZERO).show(ui, |ui| {
@@ -362,43 +360,37 @@ impl WireGuardTab {
         let screen = ctx.content_rect();
         let mut close_modal = false;
 
-        Area::new(Id::unique("wisp_modal_scrim"))
-            .order(Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, theme.palette.scrim);
-                if resp.clicked() {
-                    close_modal = true;
-                }
-            });
+        Area::new(Id::unique("wisp_modal_scrim")).order(Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, theme.palette.scrim);
+            if resp.clicked() {
+                close_modal = true;
+            }
+        });
 
         match active_modal {
             ActiveModal::Delete(name) => {
                 let mut confirm_delete = false;
-                Area::new(Id::unique("wisp_delete_modal"))
-                    .order(Order::Foreground)
-                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-                    .show(ctx, |ui| {
-                        modal_card_frame(theme).show(ui, |ui| {
-                            ui.set_width(292.0);
-                            let title = msg.format_delete_title(&name);
-                            ui.label(egui::RichText::new(title).font(SystemFontBundle::semibold(13.0)).color(theme.palette.text));
-                            ui.add_space(6.0);
-                            ui.add(egui::Label::new(egui::RichText::new(msg.modal_delete_body).size(11.5).color(theme.palette.secondary)).wrap());
-                            ui.add_space(16.0);
+                Area::new(Id::unique("wisp_delete_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                    modal_card_frame(theme).show(ui, |ui| {
+                        ui.set_width(292.0);
+                        let title = msg.format_delete_title(&name);
+                        ui.label(egui::RichText::new(title).font(SystemFontBundle::semibold(13.0)).color(theme.palette.text));
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new(msg.modal_delete_body).size(11.5).color(theme.palette.secondary)).wrap());
+                        ui.add_space(16.0);
 
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if Button::danger_solid(msg.btn_delete, 64.0).with_height(30.0).show(ui, theme).clicked() {
-                                    confirm_delete = true;
-                                }
-                                ui.add_space(8.0);
-                                if Button::secondary(msg.btn_cancel, 64.0).with_height(30.0).show(ui, theme).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::danger_solid(msg.btn_delete, 64.0).with_height(30.0).show(ui, theme).clicked() {
+                                confirm_delete = true;
+                            }
+                            ui.add_space(8.0);
+                            if Button::secondary(msg.btn_cancel, 64.0).with_height(30.0).show(ui, theme).clicked() {
+                                close_modal = true;
+                            }
                         });
                     });
+                });
 
                 if confirm_delete {
                     self.modal = None;
@@ -417,62 +409,51 @@ impl WireGuardTab {
                 }
             }
             ActiveModal::Routes(name) => {
-                let allowed_ips = self
-                    .profiles
-                    .get(&name)
-                    .map(|p| p.wireguard.allowed_ips.clone())
-                    .unwrap_or_default();
-                Area::new(Id::unique("wisp_routes_modal"))
-                    .order(Order::Foreground)
-                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-                    .show(ctx, |ui| {
-                        modal_card_frame(theme).show(ui, |ui| {
-                            let modal_inner_w = 358.0;
+                let allowed_ips = self.profiles.get(&name).map(|p| p.wireguard.allowed_ips.clone()).unwrap_or_default();
+                Area::new(Id::unique("wisp_routes_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                    modal_card_frame(theme).show(ui, |ui| {
+                        let modal_inner_w = 358.0;
+                        ui.set_width(modal_inner_w);
+
+                        ui.horizontal(|ui| {
                             ui.set_width(modal_inner_w);
-
-                            ui.horizontal(|ui| {
-                                ui.set_width(modal_inner_w);
-                                let title = format!("{name} · {} ({})", msg.label_allowed_ips, allowed_ips.len());
-                                let copy_btn = Button::ghost(msg.btn_copy, 24.0, theme.palette.accent).with_pad_x(6.0);
-                                let copy_w = copy_btn.measure(ui);
-                                let (title_rect, _) = ui.allocate_exact_size(vec2((modal_inner_w - copy_w - 8.0).max(140.0), 24.0), Sense::hover());
-                                paint_left_centered_elided(ui, title_rect, &title, SystemFontBundle::semibold(13.0), theme.palette.text);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if copy_btn.show(ui, theme).clicked() {
-                                        ui.ctx().copy_text(allowed_ips.join(", "));
-                                    }
-                                });
-                            });
-
-                            ui.add_space(10.0);
-
-                            egui::ScrollArea::vertical()
-                                .id_salt("routes_modal_scroll")
-                                .max_height(220.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let col_gap = 6.0;
-                                    let col_w = (modal_inner_w - col_gap - 8.0) * 0.5;
-                                    for pair in allowed_ips.chunks(2) {
-                                        ui.horizontal(|ui| {
-                                            paint_cidr_chip(ui, theme, col_w, &pair[0]);
-                                            if let Some(second) = pair.get(1) {
-                                                ui.add_space(col_gap);
-                                                paint_cidr_chip(ui, theme, col_w, second);
-                                            }
-                                        });
-                                        ui.add_space(6.0);
-                                    }
-                                });
-
-                            ui.add_space(12.0);
+                            let title = format!("{name} · {} ({})", msg.label_allowed_ips, allowed_ips.len());
+                            let copy_btn = Button::ghost(msg.btn_copy, 24.0, theme.palette.accent).with_pad_x(6.0);
+                            let copy_w = copy_btn.measure(ui);
+                            let (title_rect, _) = ui.allocate_exact_size(vec2((modal_inner_w - copy_w - 8.0).max(140.0), 24.0), Sense::hover());
+                            paint_left_centered_elided(ui, title_rect, &title, SystemFontBundle::semibold(13.0), theme.palette.text);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if Button::secondary(msg.btn_close, 64.0).with_height(30.0).show(ui, theme).clicked() {
-                                    close_modal = true;
+                                if copy_btn.show(ui, theme).clicked() {
+                                    ui.ctx().copy_text(allowed_ips.join(", "));
                                 }
                             });
                         });
+
+                        ui.add_space(10.0);
+
+                        egui::ScrollArea::vertical().id_salt("routes_modal_scroll").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                            let col_gap = 6.0;
+                            let col_w = (modal_inner_w - col_gap - 8.0) * 0.5;
+                            for pair in allowed_ips.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    paint_cidr_chip(ui, theme, col_w, &pair[0]);
+                                    if let Some(second) = pair.get(1) {
+                                        ui.add_space(col_gap);
+                                        paint_cidr_chip(ui, theme, col_w, second);
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::secondary(msg.btn_close, 64.0).with_height(30.0).show(ui, theme).clicked() {
+                                close_modal = true;
+                            }
+                        });
                     });
+                });
             }
             ActiveModal::ImportConflict {
                 path,
@@ -482,44 +463,36 @@ impl WireGuardTab {
                 let is_running = self.running.contains(&existing_name) || self.busy.contains_key(&existing_name);
                 let mut chosen_policy: Option<ImportConflictPolicy> = None;
 
-                Area::new(Id::unique("wisp_import_conflict_modal"))
-                    .order(Order::Foreground)
-                    .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-                    .show(ctx, |ui| {
-                        modal_card_frame(theme).show(ui, |ui| {
-                            ui.set_width(340.0);
-                            let title = msg.format_conflict_title(&existing_name);
-                            let body = if is_running {
-                                msg.modal_conflict_running_body.to_owned()
-                            } else {
-                                msg.format_conflict_body(&suggested_name)
-                            };
-                            ui.label(egui::RichText::new(title).font(SystemFontBundle::semibold(13.0)).color(theme.palette.text));
-                            ui.add_space(6.0);
-                            ui.add(egui::Label::new(egui::RichText::new(body).size(11.5).color(theme.palette.secondary)).wrap());
-                            ui.add_space(16.0);
+                Area::new(Id::unique("wisp_import_conflict_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                    modal_card_frame(theme).show(ui, |ui| {
+                        ui.set_width(340.0);
+                        let title = msg.format_conflict_title(&existing_name);
+                        let body = if is_running {
+                            msg.modal_conflict_running_body.to_owned()
+                        } else {
+                            msg.format_conflict_body(&suggested_name)
+                        };
+                        ui.label(egui::RichText::new(title).font(SystemFontBundle::semibold(13.0)).color(theme.palette.text));
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(egui::RichText::new(body).size(11.5).color(theme.palette.secondary)).wrap());
+                        ui.add_space(16.0);
 
-                            let keep_label = msg.format_keep_both(&suggested_name);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if Button::primary(&keep_label, 76.0).with_height(30.0).show(ui, theme).clicked() {
-                                    chosen_policy = Some(ImportConflictPolicy::Rename);
-                                }
-                                ui.add_space(8.0);
-                                if Button::danger_solid(msg.btn_overwrite, 60.0)
-                                    .with_height(30.0)
-                                    .with_enabled(!is_running)
-                                    .show(ui, theme)
-                                    .clicked()
-                                {
-                                    chosen_policy = Some(ImportConflictPolicy::Overwrite);
-                                }
-                                ui.add_space(8.0);
-                                if Button::secondary(msg.btn_cancel, 60.0).with_height(30.0).show(ui, theme).clicked() {
-                                    close_modal = true;
-                                }
-                            });
+                        let keep_label = msg.format_keep_both(&suggested_name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if Button::primary(&keep_label, 76.0).with_height(30.0).show(ui, theme).clicked() {
+                                chosen_policy = Some(ImportConflictPolicy::Rename);
+                            }
+                            ui.add_space(8.0);
+                            if Button::danger_solid(msg.btn_overwrite, 60.0).with_height(30.0).with_enabled(!is_running).show(ui, theme).clicked() {
+                                chosen_policy = Some(ImportConflictPolicy::Overwrite);
+                            }
+                            ui.add_space(8.0);
+                            if Button::secondary(msg.btn_cancel, 60.0).with_height(30.0).show(ui, theme).clicked() {
+                                close_modal = true;
+                            }
                         });
                     });
+                });
 
                 if let Some(policy) = chosen_policy {
                     self.modal = None;
@@ -553,10 +526,7 @@ impl WireGuardTab {
                 self.dirty_saved = true;
                 self.error_message = None;
             }
-            Ok(ImportOutcome::Conflict {
-                existing_name,
-                suggested_name,
-            }) => {
+            Ok(ImportOutcome::Conflict { existing_name, suggested_name }) => {
                 self.modal = Some(ActiveModal::ImportConflict {
                     existing_name,
                     suggested_name,
@@ -588,15 +558,7 @@ fn show_empty_detail(ui: &mut Ui, theme: &Theme, msg: &Messages, width: f32) -> 
     import_clicked
 }
 
-fn show_wg_card_header(
-    ui: &mut Ui,
-    theme: &Theme,
-    msg: &Messages,
-    inner_w: f32,
-    name: &str,
-    is_running: bool,
-    busy: Option<BusyAction>,
-) -> (bool, bool) {
+fn show_wg_card_header(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, name: &str, is_running: bool, busy: Option<BusyAction>) -> (bool, bool) {
     let mut toggle_connect = false;
     let mut open_config = false;
     let palette = theme.palette;
@@ -619,9 +581,7 @@ fn show_wg_card_header(
         .with_pad_x(12.0)
         .with_loading(connect_loading);
 
-        let open_btn = Button::ghost(msg.btn_open_config, CARD_ACTION_HEIGHT, palette.secondary)
-            .with_glyph(Glyph::Folder)
-            .with_pad_x(8.0);
+        let open_btn = Button::ghost(msg.btn_open_config, CARD_ACTION_HEIGHT, palette.secondary).with_glyph(Glyph::Folder).with_pad_x(8.0);
 
         let right_w = connect_btn.measure(ui) + 6.0 + open_btn.measure(ui);
         let left_w = (inner_w - right_w - 8.0).max(100.0);
@@ -798,16 +758,7 @@ fn form_row(ui: &mut Ui, theme: &Theme, inner_w: f32, label: &str, value: &mut S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_profile_row(
-    ui: &mut Ui,
-    theme: &Theme,
-    width: f32,
-    name: &str,
-    address: &str,
-    running: bool,
-    ws_enabled: bool,
-    selected: bool,
-) -> bool {
+fn paint_profile_row(ui: &mut Ui, theme: &Theme, width: f32, name: &str, address: &str, running: bool, ws_enabled: bool, selected: bool) -> bool {
     let palette = theme.palette;
     let (rect, response) = ui.allocate_exact_size(vec2(width, PROFILE_ROW_HEIGHT), Sense::click());
 
@@ -870,8 +821,7 @@ fn paint_toolbar_icon_btn(ui: &mut Ui, theme: &Theme, glyph: Glyph, enabled: boo
     if ui.is_rect_visible(rect) {
         let hover_t = ease(ui, response.id, enabled && response.hovered());
         if hover_t > 0.01 {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(5), Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t));
+            ui.painter().rect_filled(rect, CornerRadius::same(5), Color32::TRANSPARENT.lerp_to_gamma(palette.hover, hover_t));
         }
         let icon_color = if enabled {
             palette.secondary.lerp_to_gamma(palette.text, hover_t)

@@ -18,9 +18,9 @@ use super::tun::TunInterface;
 pub(super) use self::linux::LinuxRouteTable as PlatformRouteTable;
 #[cfg(target_os = "macos")]
 pub(super) use self::macos::MacosRouteTable as PlatformRouteTable;
+pub(super) use self::watcher::HostAddrWatcher;
 #[cfg(target_os = "windows")]
 pub(super) use self::windows::WindowsRouteTable as PlatformRouteTable;
-pub(super) use self::watcher::HostAddrWatcher;
 
 const FULL_TUNNEL_LOWER: Ipv4Cidr = Ipv4Cidr {
     network: Ipv4Addr::new(0, 0, 0, 0),

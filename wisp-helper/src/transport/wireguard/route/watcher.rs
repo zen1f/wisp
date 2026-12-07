@@ -49,7 +49,8 @@ mod unix_impl {
         addr.nl_groups = libc::RTMGRP_IPV4_IFADDR as u32;
 
         // SAFETY: binding `owned` to a properly initialized `sockaddr_nl`
-        let rc = unsafe { libc::bind(owned.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t) };
+        let rc =
+            unsafe { libc::bind(owned.as_raw_fd(), (&raw const addr).cast::<libc::sockaddr>(), std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t) };
         if rc != 0 {
             return Err(anyhow!("failed to bind AF_NETLINK socket: {}", io::Error::last_os_error()));
         }

@@ -21,8 +21,8 @@ use self::fonts::SystemFontBundle;
 use self::general_tab::GeneralTab;
 use self::icon::Glyph;
 use self::theme::{
-    BUTTON_HEIGHT, CONTENT_PAD_X, CONTENT_PAD_Y, GENERAL_WINDOW_MIN_SIZE, GENERAL_WINDOW_SIZE, INPUT_RADIUS, TUNNELS_WINDOW_MIN_SIZE,
-    TUNNELS_WINDOW_SIZE, Theme,
+    BUTTON_HEIGHT, CONTENT_PAD_X, CONTENT_PAD_Y, GENERAL_WINDOW_MIN_SIZE, GENERAL_WINDOW_SIZE, INPUT_RADIUS, TUNNELS_WINDOW_MIN_SIZE, TUNNELS_WINDOW_SIZE,
+    Theme,
 };
 use self::widgets::Button;
 use self::wireguard_tab::WireGuardTab;
@@ -72,11 +72,7 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     /// Launches the requested native settings window and blocks until closed
-    pub fn run(
-        page: SettingsPage,
-        settings: Box<dyn SettingsController>,
-        profiles: Box<dyn ProfileCatalogController>,
-    ) -> Result<SettingsWindowResult> {
+    pub fn run(page: SettingsPage, settings: Box<dyn SettingsController>, profiles: Box<dyn ProfileCatalogController>) -> Result<SettingsWindowResult> {
         let initial_settings = settings.load_settings();
         let initial_msg = Locale::resolve(initial_settings.language).messages();
         let window_title = window_title_for(page, initial_msg);
@@ -152,58 +148,51 @@ impl SettingsWindow {
     #[cfg(target_os = "macos")]
     fn show_titlebar(&self, ui: &mut egui::Ui) {
         let title = window_title_for(self.page, self.msg);
-        egui::Panel::top("settings_title")
-            .exact_size(theme::TITLEBAR_HEIGHT)
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let rect = ui.max_rect();
-                let drag = ui.interact(rect, ui.scope_id().with("title_drag"), Sense::DRAG);
-                if drag.drag_started() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-                self.theme.paint_window_title(ui, rect, title);
-                ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, self.theme.palette.softline));
-            });
+        egui::Panel::top("settings_title").exact_size(theme::TITLEBAR_HEIGHT).frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            let rect = ui.max_rect();
+            let drag = ui.interact(rect, ui.scope_id().with("title_drag"), Sense::DRAG);
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            self.theme.paint_window_title(ui, rect, title);
+            ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, self.theme.palette.softline));
+        });
     }
 
     fn show_general_footer(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme;
-        egui::Panel::bottom("settings_footer")
-            .frame(egui::Frame::NONE)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                let top = ui.cursor().top();
-                ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme.palette.border));
+        egui::Panel::bottom("settings_footer").frame(egui::Frame::NONE).show_separator_line(false).show(ui, |ui| {
+            let top = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), top, Stroke::new(1.0, theme.palette.border));
 
-                if let Some(error) = &self.validation_error {
-                    show_validation_bar(ui, &theme, error);
-                }
+            if let Some(error) = &self.validation_error {
+                show_validation_bar(ui, &theme, error);
+            }
 
-                egui::Frame::NONE.inner_margin(Margin::symmetric(CONTENT_PAD_X, CONTENT_PAD_Y)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let open_dir = Button::ghost(self.msg.btn_open_config_dir, BUTTON_HEIGHT, theme.palette.secondary).with_glyph(Glyph::Folder);
-                        if open_dir.show(ui, &theme).clicked() {
-                            let path = self.settings.config_dir();
-                            if let Err(err) = open::that_detached(&path) {
-                                self.validation_error = Some(format!("{err:#}"));
-                            }
+            egui::Frame::NONE.inner_margin(Margin::symmetric(CONTENT_PAD_X, CONTENT_PAD_Y)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let open_dir = Button::ghost(self.msg.btn_open_config_dir, BUTTON_HEIGHT, theme.palette.secondary).with_glyph(Glyph::Folder);
+                    if open_dir.show(ui, &theme).clicked() {
+                        let path = self.settings.config_dir();
+                        if let Err(err) = open::that_detached(&path) {
+                            self.validation_error = Some(format!("{err:#}"));
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if Button::primary(self.msg.btn_save, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
+                            self.try_save_general(ui.ctx());
                         }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if Button::primary(self.msg.btn_save, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
-                                self.try_save_general(ui.ctx());
-                            }
+                        ui.add_space(8.0);
 
-                            ui.add_space(8.0);
-
-                            if Button::secondary(self.msg.btn_cancel, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
-                                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                            }
-                        });
+                        if Button::secondary(self.msg.btn_cancel, ACTION_BUTTON_MIN_WIDTH).show(ui, &theme).clicked() {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                        }
                     });
                 });
             });
+        });
     }
 }
 
@@ -278,10 +267,7 @@ fn settings_viewport(page: SettingsPage, title: &str) -> ViewportBuilder {
         SettingsPage::Tunnels => (TUNNELS_WINDOW_SIZE, TUNNELS_WINDOW_MIN_SIZE),
         SettingsPage::General => (GENERAL_WINDOW_SIZE, GENERAL_WINDOW_MIN_SIZE),
     };
-    let viewport = ViewportBuilder::default()
-        .with_title(title)
-        .with_inner_size(default_size)
-        .with_min_inner_size(min_size);
+    let viewport = ViewportBuilder::default().with_title(title).with_inner_size(default_size).with_min_inner_size(min_size);
 
     #[cfg(target_os = "macos")]
     {

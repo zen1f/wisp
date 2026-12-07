@@ -136,10 +136,7 @@ pub enum ImportOutcome {
     /// Profile was imported and persisted
     Imported(Box<TunnelProfile>),
     /// A profile with `existing_name` already exists; `suggested_name` is the next available suffixed name
-    Conflict {
-        existing_name: String,
-        suggested_name: String,
-    },
+    Conflict { existing_name: String, suggested_name: String },
 }
 
 impl TunnelProfile {

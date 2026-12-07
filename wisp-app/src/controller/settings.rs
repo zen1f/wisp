@@ -74,11 +74,7 @@ impl ProfileCatalogController for FileProfileCatalogController {
     fn import_profile(&mut self, path: &Path, policy: ImportConflictPolicy) -> Result<ImportOutcome> {
         if policy == ImportConflictPolicy::Overwrite {
             let guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.strip_suffix(".conf").unwrap_or(s))
-                .unwrap_or("imported");
+            let stem = path.file_stem().and_then(|s| s.to_str()).map(|s| s.strip_suffix(".conf").unwrap_or(s)).unwrap_or("imported");
             if guard.find(stem).is_some() && self.running_profiles().contains(stem) {
                 return Err(anyhow!("cannot overwrite running tunnel '{stem}'; disconnect it first"));
             }

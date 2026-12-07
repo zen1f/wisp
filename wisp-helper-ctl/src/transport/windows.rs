@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "server")]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GetLastError};
-use windows_sys::Win32::Storage::FileSystem::WaitNamedPipeW;
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
 use crate::client;
 #[cfg(feature = "server")]
@@ -121,9 +121,9 @@ fn build_sddl(allowed_owner: Option<&OwnerPrincipal>) -> String {
 fn create_pipe_instance(pipe_name: &str, sddl: &str, first_instance: bool) -> Result<NamedPipeServer> {
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{LocalFree, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
     const SDDL_REVISION_1: u32 = 1;
 

@@ -305,11 +305,7 @@ fn format_tunnel_row_label(name: &str, profile: &TunnelProfile, session: Option<
     let ip = session.map_or(profile.wireguard.address.as_str(), |s| s.tunnel_ip.as_str());
 
     if let Some(active) = session {
-        return format!(
-            "{name}  ·  {mode} · {ip} · ↑{} ↓{}",
-            format_compact_rate(active.speed.tx_bps),
-            format_compact_rate(active.speed.rx_bps),
-        );
+        return format!("{name}  ·  {mode} · {ip} · ↑{} ↓{}", format_compact_rate(active.speed.tx_bps), format_compact_rate(active.speed.rx_bps),);
     }
 
     format!("{name}  ·  {mode} · {ip}")
@@ -351,10 +347,7 @@ mod tests {
             " ↑2K ↓1.0M"
         );
 
-        let speeds = [
-            TrafficSpeed { tx_bps: 100, rx_bps: 200 },
-            TrafficSpeed { tx_bps: 50, rx_bps: 300 },
-        ];
+        let speeds = [TrafficSpeed { tx_bps: 100, rx_bps: 200 }, TrafficSpeed { tx_bps: 50, rx_bps: 300 }];
         assert_eq!(aggregate_speed(speeds), TrafficSpeed { tx_bps: 150, rx_bps: 500 });
     }
 }

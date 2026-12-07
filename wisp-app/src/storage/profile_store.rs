@@ -82,10 +82,7 @@ impl ProfileStore {
 
     /// Returns the root configuration directory containing `config.toml` and `profiles/`
     pub fn config_dir(&self) -> PathBuf {
-        self.settings_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| self.settings_path.clone())
+        self.settings_path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.settings_path.clone())
     }
 
     /// Returns the on-disk TOML file path for `name` if the profile exists
@@ -112,9 +109,7 @@ impl ProfileStore {
             return Err(anyhow!("profile not found: {profile_name}"));
         };
         let mut candidate = existing.clone();
-        candidate
-            .apply_wstunnel_draft(draft.clone())
-            .with_context(|| format!("invalid WebSocket settings for profile '{profile_name}'"))?;
+        candidate.apply_wstunnel_draft(draft.clone()).with_context(|| format!("invalid WebSocket settings for profile '{profile_name}'"))?;
 
         let target = self.profiles_dir.join(format!("{profile_name}.toml"));
         write_toml(&candidate, &target)?;
@@ -143,10 +138,7 @@ impl ProfileStore {
                 ImportConflictPolicy::Reject => {
                     let existing_name = profile.wireguard.name;
                     let suggested_name = self.next_available_name(&existing_name);
-                    return Ok(ImportOutcome::Conflict {
-                        existing_name,
-                        suggested_name,
-                    });
+                    return Ok(ImportOutcome::Conflict { existing_name, suggested_name });
                 }
                 ImportConflictPolicy::Rename => {
                     profile.wireguard.name = self.next_available_name(profile.name());
@@ -223,16 +215,12 @@ impl ProfileStore {
 fn default_config_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        dirs::home_dir()
-            .map(|home| home.join("Library").join("Application Support").join("Wisp"))
-            .unwrap_or_else(|| env::temp_dir().join("wisp-config"))
+        dirs::home_dir().map(|home| home.join("Library").join("Application Support").join("Wisp")).unwrap_or_else(|| env::temp_dir().join("wisp-config"))
     }
 
     #[cfg(target_os = "windows")]
     {
-        dirs::config_dir()
-            .map(|dir| dir.join("Wisp"))
-            .unwrap_or_else(|| env::temp_dir().join("wisp-config"))
+        dirs::config_dir().map(|dir| dir.join("Wisp")).unwrap_or_else(|| env::temp_dir().join("wisp-config"))
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
@@ -300,14 +288,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(
-            store.import_file(&conf_home, None, ImportConflictPolicy::Reject).unwrap(),
-            ImportOutcome::Imported(_)
-        ));
-        assert!(matches!(
-            store.import_file(&conf_office, None, ImportConflictPolicy::Reject).unwrap(),
-            ImportOutcome::Imported(_)
-        ));
+        assert!(matches!(store.import_file(&conf_home, None, ImportConflictPolicy::Reject).unwrap(), ImportOutcome::Imported(_)));
+        assert!(matches!(store.import_file(&conf_office, None, ImportConflictPolicy::Reject).unwrap(), ImportOutcome::Imported(_)));
 
         let conflict = store.import_file(&conf_home, None, ImportConflictPolicy::Reject).unwrap();
         assert_eq!(
