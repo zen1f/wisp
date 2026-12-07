@@ -10,7 +10,7 @@ base64 = "0.22"
 boringtun = "0.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 log = "0.4"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
@@ -18,7 +18,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tun = { version = "0.7", features = ["async"] }
 url = "2.5"
 wisp-helper-ctl = { path = "../wisp-helper-ctl", features = ["server"] }
-wstunnel = { git = "https://github.com/erebe/wstunnel.git", tag = "v11.1.0", default-features = false, features = ["ring"] }
+wstunnel = { git = "https://github.com/erebe/wstunnel.git", tag = "v11.1.0", default-features = false, features = ["aws-lc-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

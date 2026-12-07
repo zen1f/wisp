@@ -76,7 +76,7 @@ fn main() -> Result<()> {
 
     let opts = RunOptions::parse(args)?;
     logging::init(opts.log_file.as_deref())?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut server = Server::new(env!("CARGO_PKG_VERSION"));
     if let Some(principal) = opts.owner {
