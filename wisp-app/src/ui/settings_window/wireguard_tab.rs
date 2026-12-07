@@ -7,6 +7,7 @@ use anyhow::Result;
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{Align2, Area, Color32, CornerRadius, FontId, Id, Key, Margin, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rfd::FileDialog;
+use wisp_helper_ctl::DaemonStatus;
 
 use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
@@ -51,6 +52,7 @@ enum ActiveModal {
 
 /// Inbound WireGuard profile catalog and live-tunnel control port defined by [`WireGuardTab`]
 pub trait ProfileCatalogController {
+    fn daemon_status(&self) -> DaemonStatus;
     fn list_profiles(&self) -> BTreeMap<String, TunnelProfile>;
     fn running_profiles(&self) -> BTreeSet<String>;
     fn profile_path(&self, name: &str) -> Option<PathBuf>;
@@ -67,6 +69,7 @@ pub struct WireGuardTab {
     running: BTreeSet<String>,
     profiles: BTreeMap<String, TunnelProfile>,
     ws_drafts: BTreeMap<String, WstunnelDraft>,
+    daemon_status: DaemonStatus,
 
     busy: BTreeMap<String, BusyAction>,
     modal: Option<ActiveModal>,
@@ -76,17 +79,18 @@ pub struct WireGuardTab {
 }
 
 impl WireGuardTab {
-    /// Initializes profile state from persisted `profiles` and currently `running` tunnel names
-    pub fn new(profiles: BTreeMap<String, TunnelProfile>, running: BTreeSet<String>) -> Self {
+    /// Initializes profile state from persisted `profiles`, currently `running` tunnel names, and `daemon_status`
+    pub fn new(profiles: BTreeMap<String, TunnelProfile>, running: BTreeSet<String>, daemon_status: DaemonStatus) -> Self {
         let selected = profiles.keys().next().cloned();
         let ws_drafts = profiles.iter().map(|(name, cfg)| (name.clone(), WstunnelDraft::from(&cfg.wstunnel))).collect();
         Self {
             running,
             profiles,
+            selected,
             ws_drafts,
+            daemon_status,
             busy: BTreeMap::new(),
             modal: None,
-            selected,
             dirty_saved: false,
             error_message: None,
         }
@@ -102,9 +106,10 @@ impl WireGuardTab {
         self.dirty_saved
     }
 
-    /// Refreshes the running tunnel set from the helper daemon
-    pub fn refresh_running(&mut self, catalog: &dyn ProfileCatalogController) {
+    /// Refreshes the running tunnel set and helper daemon readiness status
+    pub fn refresh_status(&mut self, catalog: &dyn ProfileCatalogController) {
         self.running = catalog.running_profiles();
+        self.daemon_status = catalog.daemon_status();
     }
 
     /// Polls completed async connect/disconnect operations
@@ -112,7 +117,7 @@ impl WireGuardTab {
         let Some(outcome) = catalog.poll_action_outcome() else {
             return;
         };
-        self.running = catalog.running_profiles();
+        self.refresh_status(catalog);
         match outcome {
             TunnelActionOutcome::Connected(name) | TunnelActionOutcome::Disconnected(name) => {
                 self.busy.remove(&name);
@@ -255,7 +260,6 @@ impl WireGuardTab {
             };
 
             let is_running = self.running.contains(&name);
-            let busy_action = self.busy.get(&name).copied();
             let inner_w = (width - f32::from(CARD_PAD) * 2.0).max(200.0);
 
             let mut toggle_connect = false;
@@ -265,7 +269,7 @@ impl WireGuardTab {
             // Card 1: WireGuard summary
             theme.card_frame(Margin::same(CARD_PAD)).show(ui, |ui| {
                 ui.set_width(inner_w);
-                (toggle_connect, open_config) = show_wg_card_header(ui, theme, msg, inner_w, &name, is_running, busy_action);
+                (toggle_connect, open_config) = self.show_wg_card_header(ui, theme, msg, inner_w, &name);
 
                 ui.add_space(12.0);
                 theme.paint_hairline(ui);
@@ -314,7 +318,7 @@ impl WireGuardTab {
                 if is_running {
                     self.busy.insert(name.clone(), BusyAction::Disconnecting);
                     catalog.start_disconnect_profile(&name);
-                } else {
+                } else if self.daemon_status == DaemonStatus::Ready {
                     let current_draft = self.ws_drafts.get(&name).cloned().unwrap_or(saved_draft.clone());
                     match catalog.start_connect_profile(&name, &current_draft) {
                         Ok(()) => {
@@ -536,6 +540,78 @@ impl WireGuardTab {
             Err(err) => self.error_message = Some(format!("{err:#}")),
         }
     }
+
+    fn show_wg_card_header(&self, ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, name: &str) -> (bool, bool) {
+        let mut toggle_connect = false;
+        let mut open_config = false;
+        let palette = theme.palette;
+        let is_running = self.running.contains(name);
+        let busy = self.busy.get(name).copied();
+        let connect_enabled = is_running || self.daemon_status == DaemonStatus::Ready;
+        let disabled_hint = (!connect_enabled).then_some(match self.daemon_status {
+            DaemonStatus::NotInstalled => msg.status_daemon_not_installed,
+            DaemonStatus::Outdated => msg.status_daemon_outdated,
+            DaemonStatus::Ready => "",
+        });
+
+        ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+
+            let (connect_label, connect_loading) = match busy {
+                Some(BusyAction::Connecting) => (msg.profile_connecting_badge, true),
+                Some(BusyAction::Disconnecting) => (msg.profile_disconnecting_badge, true),
+                None if is_running => (msg.menu_disconnect, false),
+                None => (msg.menu_connect, false),
+            };
+            let connect_btn = if is_running {
+                Button::secondary(connect_label, 60.0)
+            } else {
+                Button::primary(connect_label, 60.0)
+            }
+            .with_height(CARD_ACTION_HEIGHT)
+            .with_pad_x(12.0)
+            .with_enabled(connect_enabled)
+            .with_loading(connect_loading);
+
+            let open_btn = Button::ghost(msg.btn_open_config, CARD_ACTION_HEIGHT, palette.secondary).with_glyph(Glyph::Folder).with_pad_x(8.0);
+
+            let right_w = connect_btn.measure(ui) + 6.0 + open_btn.measure(ui);
+            let left_w = (inner_w - right_w - 8.0).max(100.0);
+
+            let (badge_label, badge_bg, badge_fg) = match busy {
+                Some(BusyAction::Connecting) => (msg.profile_connecting_badge, palette.accent_soft, palette.accent),
+                Some(BusyAction::Disconnecting) => (msg.profile_disconnecting_badge, palette.accent_soft, palette.accent),
+                None if is_running => (msg.profile_running_badge, palette.green_soft, palette.green),
+                None => (msg.profile_idle_badge, palette.control, palette.secondary),
+            };
+            let badge_w = measure_status_badge(ui, badge_label);
+
+            let (left_rect, left_resp) = ui.allocate_exact_size(vec2(left_w, CARD_ACTION_HEIGHT), Sense::hover());
+            let title_rect = Rect::from_min_max(left_rect.min, pos2((left_rect.right() - badge_w - 8.0).max(left_rect.left()), left_rect.bottom()));
+            let (title_w, elided) = paint_left_centered_elided(ui, title_rect, name, SystemFontBundle::semibold(15.0), palette.text);
+            if elided {
+                left_resp.on_hover_text(name);
+            }
+
+            paint_status_badge(ui, badge_label, pos2(left_rect.left() + title_w + 8.0, left_rect.center().y), badge_bg, badge_fg);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let connect_resp = connect_btn.show(ui, theme);
+                if connect_enabled && connect_resp.clicked() {
+                    toggle_connect = true;
+                }
+                if let Some(hint) = disabled_hint {
+                    connect_resp.on_hover_text(hint);
+                }
+                ui.add_space(6.0);
+                if open_btn.show(ui, theme).clicked() {
+                    open_config = true;
+                }
+            });
+        });
+
+        (toggle_connect, open_config)
+    }
 }
 
 fn show_empty_detail(ui: &mut Ui, theme: &Theme, msg: &Messages, width: f32) -> bool {
@@ -556,65 +632,6 @@ fn show_empty_detail(ui: &mut Ui, theme: &Theme, msg: &Messages, width: f32) -> 
         });
     });
     import_clicked
-}
-
-fn show_wg_card_header(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, name: &str, is_running: bool, busy: Option<BusyAction>) -> (bool, bool) {
-    let mut toggle_connect = false;
-    let mut open_config = false;
-    let palette = theme.palette;
-
-    ui.horizontal(|ui| {
-        ui.set_width(inner_w);
-
-        let (connect_label, connect_loading) = match busy {
-            Some(BusyAction::Connecting) => (msg.profile_connecting_badge, true),
-            Some(BusyAction::Disconnecting) => (msg.profile_disconnecting_badge, true),
-            None if is_running => (msg.menu_disconnect, false),
-            None => (msg.menu_connect, false),
-        };
-        let connect_btn = if is_running {
-            Button::secondary(connect_label, 60.0)
-        } else {
-            Button::primary(connect_label, 60.0)
-        }
-        .with_height(CARD_ACTION_HEIGHT)
-        .with_pad_x(12.0)
-        .with_loading(connect_loading);
-
-        let open_btn = Button::ghost(msg.btn_open_config, CARD_ACTION_HEIGHT, palette.secondary).with_glyph(Glyph::Folder).with_pad_x(8.0);
-
-        let right_w = connect_btn.measure(ui) + 6.0 + open_btn.measure(ui);
-        let left_w = (inner_w - right_w - 8.0).max(100.0);
-
-        let (badge_label, badge_bg, badge_fg) = match busy {
-            Some(BusyAction::Connecting) => (msg.profile_connecting_badge, palette.accent_soft, palette.accent),
-            Some(BusyAction::Disconnecting) => (msg.profile_disconnecting_badge, palette.accent_soft, palette.accent),
-            None if is_running => (msg.profile_running_badge, palette.green_soft, palette.green),
-            None => (msg.profile_idle_badge, palette.control, palette.secondary),
-        };
-        let badge_w = measure_status_badge(ui, badge_label);
-
-        let (left_rect, left_resp) = ui.allocate_exact_size(vec2(left_w, CARD_ACTION_HEIGHT), Sense::hover());
-        let title_rect = Rect::from_min_max(left_rect.min, pos2((left_rect.right() - badge_w - 8.0).max(left_rect.left()), left_rect.bottom()));
-        let (title_w, elided) = paint_left_centered_elided(ui, title_rect, name, SystemFontBundle::semibold(15.0), palette.text);
-        if elided {
-            left_resp.on_hover_text(name);
-        }
-
-        paint_status_badge(ui, badge_label, pos2(left_rect.left() + title_w + 8.0, left_rect.center().y), badge_bg, badge_fg);
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if connect_btn.show(ui, theme).clicked() {
-                toggle_connect = true;
-            }
-            ui.add_space(6.0);
-            if open_btn.show(ui, theme).clicked() {
-                open_config = true;
-            }
-        });
-    });
-
-    (toggle_connect, open_config)
 }
 
 fn show_allowed_ips_row(ui: &mut Ui, theme: &Theme, msg: &Messages, inner_w: f32, allowed_ips: &[String]) -> bool {

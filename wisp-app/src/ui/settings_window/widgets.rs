@@ -184,20 +184,21 @@ impl<'a> Button<'a> {
         let pressed_t = ease(ui, response.id.with("press"), interactive && response.is_pointer_button_down_on());
         let scale = egui::lerp(1.0..=0.96, pressed_t);
         let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
-        let alpha = if self.enabled || self.loading { 1.0 } else { 0.45 };
 
-        let (fill, hover_fill, border, text) = self.colors(palette);
-        let hover_text = match self.role {
-            ButtonRole::Ghost(_) => palette.text,
-            ButtonRole::Primary | ButtonRole::Secondary | ButtonRole::DangerSolid => text,
+        let (bg, stroke, fg) = if !self.enabled && !self.loading {
+            self.disabled_colors(palette)
+        } else {
+            let (fill, hover_fill, border, text) = self.colors(palette);
+            let hover_text = match self.role {
+                ButtonRole::Ghost(_) => palette.text,
+                ButtonRole::Primary | ButtonRole::Secondary | ButtonRole::DangerSolid => text,
+            };
+            let mut bg = fill.lerp_to_gamma(hover_fill, hover_t);
+            if pressed_t > 0.01 {
+                bg = bg.lerp_to_gamma(palette.border, pressed_t * 0.25);
+            }
+            (bg, border, text.lerp_to_gamma(hover_text, hover_t))
         };
-        let mut bg = fill.lerp_to_gamma(hover_fill, hover_t);
-        if pressed_t > 0.01 {
-            bg = bg.lerp_to_gamma(palette.border, pressed_t * 0.25);
-        }
-        let bg = scale_alpha(bg, alpha);
-        let fg = scale_alpha(text.lerp_to_gamma(hover_text, hover_t), alpha);
-        let stroke = scale_alpha(border, alpha);
 
         if self.role == ButtonRole::Primary && interactive {
             let shadow = Shadow {
@@ -238,6 +239,13 @@ impl<'a> Button<'a> {
             ButtonRole::Secondary => (palette.control, palette.hover, palette.softline, palette.text),
             ButtonRole::DangerSolid => (palette.danger_solid, palette.danger, palette.danger_solid, Color32::WHITE),
             ButtonRole::Ghost(color) => (Color32::TRANSPARENT, palette.hover, Color32::TRANSPARENT, color),
+        }
+    }
+
+    fn disabled_colors(&self, palette: Palette) -> (Color32, Color32, Color32) {
+        match self.role {
+            ButtonRole::Primary | ButtonRole::Secondary | ButtonRole::DangerSolid => (palette.control, palette.softline, scale_alpha(palette.secondary, 0.55)),
+            ButtonRole::Ghost(color) => (Color32::TRANSPARENT, Color32::TRANSPARENT, scale_alpha(color, 0.45)),
         }
     }
 }

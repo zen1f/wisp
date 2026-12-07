@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, Submenu};
@@ -6,6 +7,7 @@ use wisp_helper_ctl::{ComponentStatus, DaemonStatus, SessionNotice, SessionStatu
 
 use crate::config::{AppSettings, TunnelProfile};
 use crate::ui::i18n::Messages;
+use crate::ui::menu::Notifier;
 
 /// Derived tunnel status returned to [`super::MenuBar`] for bar-title rendering
 #[derive(Debug, Clone)]
@@ -34,6 +36,7 @@ struct TunnelSubmenu {
 
 /// Multi-tunnel domain menu managing the summary status line, `Tunnels` submenu, and `Disconnect All` action
 pub struct TunnelMenu {
+    notifier: Arc<dyn Notifier>,
     controller: Box<dyn TunnelController>,
 
     status_entry: Option<MenuItem>,
@@ -49,9 +52,10 @@ pub struct TunnelMenu {
 }
 
 impl TunnelMenu {
-    /// Creates a tunnel domain menu backed by `controller`
-    pub fn new(controller: Box<dyn TunnelController>) -> Self {
+    /// Creates a tunnel domain menu backed by `controller` and `notifier`
+    pub fn new(controller: Box<dyn TunnelController>, notifier: Arc<dyn Notifier>) -> Self {
         Self {
+            notifier,
             controller,
             status_entry: None,
             tunnels_submenu: None,
@@ -106,7 +110,7 @@ impl TunnelMenu {
     pub fn sync(&mut self, msg: &Messages, daemon_status: DaemonStatus) -> TunnelViewState {
         for notice in self.controller.drain_session_notices() {
             let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
-            super::send_notification(msg.notify_network_disconnected_title, &body);
+            self.notifier.notify(msg.notify_network_disconnected_title, &body);
         }
 
         let profiles = self.controller.profiles();

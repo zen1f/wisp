@@ -21,9 +21,9 @@ use wisp_app::controller::{
 };
 use wisp_app::storage::ProfileStore;
 use wisp_app::system::{
-    AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, default_app_log_path, trim_memory,
+    AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, SystemNotifier, default_app_log_path, trim_memory,
 };
-use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, TunnelMenu};
+use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, Notifier, TunnelMenu};
 use wisp_app::ui::settings_window::{SettingsWindow, SettingsWindowResult};
 use wisp_app::ui::{AppEvent, SettingsPage};
 use wisp_helper_ctl::{Client, Daemon};
@@ -181,9 +181,16 @@ fn run_settings(page: SettingsPage) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let daemon = match Daemon::new() {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            log::error!("failed to initialize helper daemon controller: {err:#}");
+            return ExitCode::from(1);
+        }
+    };
 
     let settings = Box::new(FileSettingsController::new(Arc::clone(&store)));
-    let profiles = Box::new(FileProfileCatalogController::new(store, Client::new()));
+    let profiles = Box::new(FileProfileCatalogController::new(store, daemon, Client::new()));
 
     match SettingsWindow::run(page, settings, profiles) {
         Ok(SettingsWindowResult::Saved) => ExitCode::from(EXIT_CODE_SAVED as u8),
@@ -201,6 +208,7 @@ fn run_ui() -> Result<()> {
         return Ok(());
     };
 
+    let notifier: Arc<dyn Notifier> = Arc::new(SystemNotifier::new());
     let event_loop = build_event_loop()?;
 
     let waker = event_loop.create_proxy();
@@ -215,13 +223,13 @@ fn run_ui() -> Result<()> {
     let logs = LogFiles::new(daemon.log_path().to_path_buf(), default_app_log_path());
     let kernel = Arc::new(Mutex::new(AppKernel::new(store, daemon, client, logs, Some(waker.clone()))));
 
-    let tunnel_menu = TunnelMenu::new(Box::new(AppTunnelController::new(Arc::clone(&kernel))));
-    let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel))));
-    let log_menu = LogMenu::new(Box::new(AppLogController::new(Arc::clone(&kernel))));
+    let tunnel_menu = TunnelMenu::new(Box::new(AppTunnelController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
+    let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
+    let log_menu = LogMenu::new(Box::new(AppLogController::new(Arc::clone(&kernel))), Arc::clone(&notifier));
     let language_ctrl = Box::new(AppLanguageController::new(Arc::clone(&kernel)));
     let launcher = Box::new(SubprocessSettingsLauncher::new(waker));
 
-    let menu_bar = MenuBar::new(tunnel_menu, daemon_menu, log_menu, language_ctrl, launcher)?;
+    let menu_bar = MenuBar::new(tunnel_menu, daemon_menu, log_menu, language_ctrl, launcher, notifier)?;
     trim_memory();
 
     let mut app = UiApp {

@@ -5,6 +5,7 @@ mod icon;
 mod log;
 mod tunnel;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,6 +24,12 @@ pub use self::tunnel::{TunnelController, TunnelMenu};
 const APP_VERSION_LABEL: &str = concat!("Wisp v", env!("CARGO_PKG_VERSION"));
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2500);
+
+/// Outbound port for delivering non-blocking desktop notifications
+pub trait Notifier: Send + Sync {
+    /// Enqueues a desktop notification with `title` and `body`
+    fn notify(&self, title: &str, body: &str);
+}
 
 /// Outbound port for opening and closing the standalone settings window subprocess
 pub trait SettingsWindowOpener {
@@ -45,6 +52,7 @@ pub struct MenuBar {
     tunnel: TunnelMenu,
 
     language: Box<dyn LanguageController>,
+    notifier: Arc<dyn Notifier>,
     settings_opener: Box<dyn SettingsWindowOpener>,
 
     msg: &'static Messages,
@@ -64,6 +72,7 @@ impl MenuBar {
         mut log: LogMenu,
         language: Box<dyn LanguageController>,
         settings_opener: Box<dyn SettingsWindowOpener>,
+        notifier: Arc<dyn Notifier>,
     ) -> Result<Self> {
         let locale = Locale::resolve(language.current_language());
         let msg = locale.messages();
@@ -100,6 +109,7 @@ impl MenuBar {
             daemon,
             tunnel,
             language,
+            notifier,
             quit_entry,
             settings_opener,
             settings_submenu,
@@ -172,7 +182,7 @@ impl MenuBar {
 
     /// Sends a desktop notification for an async tunnel start failure and refreshes menu state
     pub fn notify_connect_failed(&mut self, reason: &str) {
-        send_notification(self.msg.notify_connect_failed_title, reason);
+        self.notifier.notify(self.msg.notify_connect_failed_title, reason);
         self.refresh();
     }
 
@@ -202,12 +212,6 @@ impl MenuBar {
         self.tunnel.retranslate(self.msg, daemon_status);
         self.daemon.retranslate(self.msg);
         self.log.retranslate(self.msg);
-    }
-}
-
-pub(super) fn send_notification(title: &str, body: &str) {
-    if let Err(err) = notify_rust::Notification::new().summary(&format!("Wisp - {title}")).body(body).show() {
-        ::log::warn!("failed to send desktop notification: {err}");
     }
 }
 

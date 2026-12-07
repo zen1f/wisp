@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuId, MenuItem};
 use wisp_helper_ctl::DaemonStatus;
 
 use crate::ui::i18n::Messages;
-use crate::ui::menu::send_notification;
+use crate::ui::menu::Notifier;
 
 /// Inbound daemon deployment controller port defined by [`DaemonMenu`]
 pub trait DaemonController {
@@ -16,16 +18,18 @@ pub trait DaemonController {
 /// Daemon deployment domain menu managing helper service install, upgrade, and uninstall actions
 pub struct DaemonMenu {
     action: Option<MenuItem>,
+    notifier: Arc<dyn Notifier>,
     controller: Box<dyn DaemonController>,
 
     last_status: DaemonStatus,
 }
 
 impl DaemonMenu {
-    /// Creates a daemon deployment menu backed by `controller`
-    pub fn new(controller: Box<dyn DaemonController>) -> Self {
+    /// Creates a daemon deployment menu backed by `controller` and `notifier`
+    pub fn new(controller: Box<dyn DaemonController>, notifier: Arc<dyn Notifier>) -> Self {
         let last_status = controller.status();
         Self {
+            notifier,
             controller,
             last_status,
             action: None,
@@ -80,10 +84,10 @@ impl DaemonMenu {
         let service_name = self.controller.service_name();
         if self.last_status == DaemonStatus::Ready {
             self.controller.uninstall()?;
-            send_notification(msg.notify_daemon_uninstalled_title, &msg.format_daemon_uninstalled(service_name));
+            self.notifier.notify(msg.notify_daemon_uninstalled_title, &msg.format_daemon_uninstalled(service_name));
         } else {
             self.controller.install()?;
-            send_notification(msg.notify_daemon_installed_title, &msg.format_daemon_installed(service_name));
+            self.notifier.notify(msg.notify_daemon_installed_title, &msg.format_daemon_installed(service_name));
         }
         Ok(true)
     }

@@ -98,7 +98,8 @@ impl SettingsWindow {
                 let loaded_settings = settings.load_settings();
                 let msg = Locale::resolve(loaded_settings.language).messages();
                 let running = profiles.running_profiles();
-                let wireguard = WireGuardTab::new(profiles.list_profiles(), running);
+                let daemon_status = profiles.daemon_status();
+                let wireguard = WireGuardTab::new(profiles.list_profiles(), running, daemon_status);
                 let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar);
 
                 Ok(Box::new(Self {
@@ -210,7 +211,7 @@ impl eframe::App for SettingsWindow {
                 self.saved.store(true, Ordering::Release);
             }
             if self.last_status_poll.elapsed() >= STATUS_REFRESH_INTERVAL {
-                self.wireguard.refresh_running(self.profiles.as_ref());
+                self.wireguard.refresh_status(self.profiles.as_ref());
                 self.last_status_poll = Instant::now();
             }
             let next_poll = if self.wireguard.has_busy_actions() {

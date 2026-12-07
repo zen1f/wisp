@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use wisp_helper_ctl::{Client, SessionSpec};
+use wisp_helper_ctl::{Client, Daemon, DaemonStatus, SessionSpec};
 
 use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, TunnelProfile, WstunnelDraft};
 use crate::storage::ProfileStore;
@@ -17,8 +17,10 @@ pub struct FileSettingsController {
 
 /// Disk-backed profile catalog and live-tunnel status controller used inside `--settings`
 pub struct FileProfileCatalogController {
-    client: Client,
     store: Arc<Mutex<ProfileStore>>,
+    client: Client,
+    daemon: Daemon,
+
     outcome_tx: Sender<TunnelActionOutcome>,
     outcome_rx: Receiver<TunnelActionOutcome>,
 }
@@ -46,12 +48,13 @@ impl SettingsController for FileSettingsController {
 }
 
 impl FileProfileCatalogController {
-    /// Creates a profile catalog controller backed by `store` and helper `client`
-    pub fn new(store: Arc<Mutex<ProfileStore>>, client: Client) -> Self {
+    /// Creates a profile catalog controller backed by `store`, helper `daemon`, and `client`
+    pub fn new(store: Arc<Mutex<ProfileStore>>, daemon: Daemon, client: Client) -> Self {
         let (outcome_tx, outcome_rx) = mpsc::channel();
         Self {
             store,
             client,
+            daemon,
             outcome_tx,
             outcome_rx,
         }
@@ -59,6 +62,10 @@ impl FileProfileCatalogController {
 }
 
 impl ProfileCatalogController for FileProfileCatalogController {
+    fn daemon_status(&self) -> DaemonStatus {
+        self.daemon.status(&self.client)
+    }
+
     fn list_profiles(&self) -> BTreeMap<String, TunnelProfile> {
         self.store.lock().map_or_else(|_| BTreeMap::new(), |s| s.all().clone())
     }
@@ -97,6 +104,10 @@ impl ProfileCatalogController for FileProfileCatalogController {
     }
 
     fn start_connect_profile(&mut self, name: &str, ws_draft: &WstunnelDraft) -> Result<()> {
+        if self.daemon.status(&self.client) != DaemonStatus::Ready {
+            return Err(anyhow!("helper daemon is not installed or outdated"));
+        }
+
         let profile = {
             let guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
             let mut profile = guard.find(name).ok_or_else(|| anyhow!("profile not found: {name}"))?.clone();

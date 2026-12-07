@@ -1,10 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::ui::i18n::Messages;
-use crate::ui::menu::send_notification;
+use crate::ui::menu::Notifier;
 
 /// Log file selector for the Logs submenu
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,13 +32,18 @@ struct LogEntries {
 /// Log domain menu managing the Logs submenu (open core log, open app log, clear logs)
 pub struct LogMenu {
     entries: Option<LogEntries>,
+    notifier: Arc<dyn Notifier>,
     controller: Box<dyn LogController>,
 }
 
 impl LogMenu {
-    /// Creates a log domain menu backed by `controller`
-    pub fn new(controller: Box<dyn LogController>) -> Self {
-        Self { controller, entries: None }
+    /// Creates a log domain menu backed by `controller` and `notifier`
+    pub fn new(controller: Box<dyn LogController>, notifier: Arc<dyn Notifier>) -> Self {
+        Self {
+            notifier,
+            controller,
+            entries: None,
+        }
     }
 
     /// Mounts the Logs submenu onto `menu`
@@ -93,7 +99,7 @@ impl LogMenu {
 
         if menu_id == entries.clear_logs.id() {
             self.controller.clear_logs()?;
-            send_notification(msg.notify_logs_cleared_title, msg.notify_logs_cleared_body);
+            self.notifier.notify(msg.notify_logs_cleared_title, msg.notify_logs_cleared_body);
             return Ok(true);
         }
 
