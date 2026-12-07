@@ -1,106 +1,89 @@
-use std::fs;
 use std::future::Future;
-use std::os::unix::fs::{PermissionsExt, chown};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
+use anyhow::Result;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::model::{SessionSpec, Snapshot, TrafficSpeed};
-use crate::wire::{self, ControlCmd, ControlResponse, HelperInfo};
+use crate::owner::OwnerPrincipal;
+use crate::protocol::{ControlCmd, ControlResponse};
+use crate::{SessionNotice, SessionSpec, SessionStatus};
 
 const MAX_CONTROL_LINE_BYTES: u64 = 64 * 1024;
 
-/// Tunnel session lifecycle contract implemented by the helper daemon and driven by [`Server`]
-pub trait SessionHandler: Send + Sync + 'static {
-    /// Starts or replaces the active tunnel session using `spec`
-    fn start(&self, spec: SessionSpec) -> impl Future<Output = Result<()>> + Send;
-    /// Stops the active tunnel session and releases utun interfaces and routes
-    fn stop(&self) -> impl Future<Output = ()> + Send;
-    /// Returns the active session snapshot, or `None` when idle
-    fn snapshot(&self) -> impl Future<Output = Option<Snapshot>> + Send;
-    /// Returns the active session transfer rates, or `None` when idle
-    fn speed(&self) -> impl Future<Output = Option<TrafficSpeed>> + Send;
+/// Server-side IPC transport port owned by [`Server`]
+pub(crate) trait Transport: Send {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn addr(&self) -> &str;
+    fn accept(&mut self) -> impl Future<Output = Result<Self::Stream>> + Send;
 }
 
-struct SocketGuard(PathBuf);
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-        log::info!("removed control socket file, path={}", self.0.display());
+/// Tunnel session lifecycle contract implemented by the helper daemon and driven by [`Server`]
+pub trait SessionHandler: Send + Sync + 'static {
+    /// Starts or replaces the tunnel session identified by `spec.wireguard.profile_name`
+    fn start(&self, spec: SessionSpec) -> impl Future<Output = Result<()>> + Send;
+    /// Stops a single tunnel session identified by `profile_name`
+    fn stop(&self, profile_name: &str) -> impl Future<Output = ()> + Send;
+    /// Stops all active tunnel sessions and releases tunnel interfaces and routes
+    fn stop_all(&self) -> impl Future<Output = ()> + Send;
+    /// Returns statuses for all active tunnel sessions
+    fn active_sessions(&self) -> impl Future<Output = Vec<SessionStatus>> + Send;
+    /// Drains pending auto-disconnect notices emitted by stopped sessions
+    fn drain_notices(&self) -> impl Future<Output = Vec<SessionNotice>> + Send {
+        std::future::ready(Vec::new())
     }
 }
 
-/// Async control-plane server that binds the Unix domain socket, reports helper version metadata, and handles graceful signal shutdown
+/// Async control-plane server that dispatches client requests until the caller's shutdown future completes
 pub struct Server {
-    socket_path: PathBuf,
-    info: HelperInfo,
-    allowed_uid: Option<u32>,
+    version: String,
+    allowed_owner: Option<OwnerPrincipal>,
 }
 
 impl Server {
     /// Creates a control-plane server reporting `version` to connected clients
     pub fn new(version: impl Into<String>) -> Self {
         Self {
-            socket_path: PathBuf::from(wire::CONTROL_SOCKET),
-            info: HelperInfo { version: version.into() },
-            allowed_uid: None,
+            version: version.into(),
+            allowed_owner: None,
         }
     }
 
-    /// Restricts non-root control socket access to the specified Unix user ID
-    pub fn with_allowed_uid(mut self, uid: u32) -> Self {
-        self.allowed_uid = Some(uid);
+    /// Restricts non-privileged control access to the specified local owner principal
+    pub fn with_allowed_owner(mut self, owner: OwnerPrincipal) -> Self {
+        self.allowed_owner = Some(owner);
         self
     }
 
-    /// Binds the control socket and dispatches client requests until `SIGTERM` or `SIGINT`, stopping `handler` cleanly before exit
-    pub async fn serve<H: SessionHandler>(self, handler: H) -> Result<()> {
-        let path = self.socket_path.clone();
-        let _ = fs::remove_file(&path);
+    pub(crate) fn allowed_owner(&self) -> Option<&OwnerPrincipal> {
+        self.allowed_owner.as_ref()
+    }
 
-        let listener = UnixListener::bind(&path).with_context(|| format!("failed to bind control socket at {}", path.display()))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).context("failed to set permissions on control socket")?;
-        if let Some(uid) = self.allowed_uid {
-            chown(&path, Some(uid), Some(0)).with_context(|| format!("failed to set ownership on control socket for uid {uid}"))?;
-        }
-        let _guard = SocketGuard(path);
-
+    pub(crate) async fn serve_with<T, H, F>(self, mut transport: T, handler: H, shutdown: F) -> Result<()>
+    where
+        T: Transport,
+        H: SessionHandler,
+        F: Future<Output = ()> + Send,
+    {
         let shared_handler = Arc::new(handler);
-        let info = Arc::new(self.info);
-        let allowed_uid = self.allowed_uid;
-        let mut sigterm = signal(SignalKind::terminate()).context("failed to register SIGTERM handler")?;
-        let mut sigint = signal(SignalKind::interrupt()).context("failed to register SIGINT handler")?;
+        let version: Arc<str> = Arc::from(self.version);
+        tokio::pin!(shutdown);
 
-        log::info!(
-            "wisp helper server started, label={}, version={}, socket={}, allowed_uid={:?}",
-            wire::HELPER_LABEL,
-            info.version,
-            wire::CONTROL_SOCKET,
-            allowed_uid
-        );
+        log::info!("wisp helper server started, version={}, addr={}, allowed_owner={:?}", version, transport.addr(), self.allowed_owner);
 
         loop {
             tokio::select! {
-                _ = sigterm.recv() => {
-                    log::info!("received SIGTERM, shutting down helper server");
+                _ = &mut shutdown => {
+                    log::info!("shutdown signal received, stopping helper server");
                     break;
                 }
-                _ = sigint.recv() => {
-                    log::info!("received SIGINT, shutting down helper server");
-                    break;
-                }
-                res = listener.accept() => {
+                res = transport.accept() => {
                     match res {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             let h = shared_handler.clone();
-                            let i = info.clone();
+                            let v = version.clone();
                             tokio::spawn(async move {
-                                Self::handle_client(stream, h, i, allowed_uid).await;
+                                Self::dispatch_connection(stream, h, v).await;
                             });
                         }
                         Err(e) => log::warn!("failed to accept control client: {e}"),
@@ -109,26 +92,17 @@ impl Server {
             }
         }
 
-        shared_handler.stop().await;
+        shared_handler.stop_all().await;
         log::info!("wisp helper server exited cleanly");
         Ok(())
     }
 
-    fn is_uid_authorized(peer_uid: u32, allowed_uid: Option<u32>) -> bool {
-        peer_uid == 0 || allowed_uid.is_some_and(|uid| peer_uid == uid)
-    }
-
-    async fn handle_client<H: SessionHandler>(stream: UnixStream, handler: Arc<H>, info: Arc<HelperInfo>, allowed_uid: Option<u32>) {
-        let Ok(cred) = stream.peer_cred() else {
-            log::warn!("rejected control client: unable to read peer credentials");
-            return;
-        };
-        if !Self::is_uid_authorized(cred.uid(), allowed_uid) {
-            log::warn!("rejected unauthorized control client, peer_uid={}, allowed_uid={:?}", cred.uid(), allowed_uid);
-            return;
-        }
-
-        let (reader, mut writer) = stream.into_split();
+    async fn dispatch_connection<S, H>(stream: S, handler: Arc<H>, version: Arc<str>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        H: SessionHandler,
+    {
+        let (reader, mut writer) = tokio::io::split(stream);
         let mut line = String::new();
         if BufReader::new(reader.take(MAX_CONTROL_LINE_BYTES)).read_line(&mut line).await.is_err() {
             return;
@@ -138,11 +112,15 @@ impl Server {
         };
 
         let resp = match cmd {
-            ControlCmd::QueryInfo => ControlResponse::Info((*info).clone()),
-            ControlCmd::QueryStatus => ControlResponse::Status(handler.snapshot().await),
-            ControlCmd::QuerySpeed => ControlResponse::Speed(handler.speed().await),
-            ControlCmd::Stop => {
-                handler.stop().await;
+            ControlCmd::QueryVersion => ControlResponse::Version(version.to_string()),
+            ControlCmd::QueryStatus => ControlResponse::Status(handler.active_sessions().await),
+            ControlCmd::DrainNotices => ControlResponse::Notices(handler.drain_notices().await),
+            ControlCmd::Stop(profile_name) => {
+                handler.stop(&profile_name).await;
+                ControlResponse::Ok
+            }
+            ControlCmd::StopAll => {
+                handler.stop_all().await;
                 ControlResponse::Ok
             }
             ControlCmd::Start(spec) => match spec.validate() {
@@ -168,14 +146,116 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_uid_authorization() {
-        assert!(Server::is_uid_authorized(0, None));
-        assert!(!Server::is_uid_authorized(501, None));
-        assert!(Server::is_uid_authorized(0, Some(501)));
-        assert!(Server::is_uid_authorized(501, Some(501)));
-        assert!(!Server::is_uid_authorized(502, Some(501)));
+    use tokio::io::DuplexStream;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+    use crate::{TrafficSpeed, WireGuardSpec};
+
+    struct MemoryTransport {
+        incoming: mpsc::Receiver<DuplexStream>,
+    }
+
+    impl Transport for MemoryTransport {
+        type Stream = DuplexStream;
+
+        fn addr(&self) -> &str {
+            "memory://control"
+        }
+
+        async fn accept(&mut self) -> Result<Self::Stream> {
+            self.incoming.recv().await.ok_or_else(|| anyhow::anyhow!("transport closed"))
+        }
+    }
+
+    struct StubHandler {
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl SessionHandler for StubHandler {
+        async fn start(&self, _spec: SessionSpec) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stop(&self, _profile_name: &str) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn stop_all(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn active_sessions(&self) -> Vec<SessionStatus> {
+            vec![SessionStatus {
+                tunnel_ip: String::from("10.0.0.2"),
+                profile_name: String::from("home"),
+                endpoint_display: String::from("UDP (example.com:51820)"),
+                wstunnel_enabled: false,
+                speed: TrafficSpeed { tx_bps: 7, rx_bps: 9 },
+                tx_bytes: 0,
+                rx_bytes: 0,
+                last_handshake_secs: None,
+                components: BTreeMap::new(),
+            }]
+        }
+    }
+
+    async fn exchange(tx: &mpsc::Sender<DuplexStream>, cmd: &ControlCmd) -> ControlResponse {
+        let (mut client_side, server_side) = tokio::io::duplex(4096);
+        tx.send(server_side).await.unwrap();
+
+        let payload = serde_json::to_string(cmd).unwrap();
+        client_side.write_all(format!("{payload}\n").as_bytes()).await.unwrap();
+
+        let mut line = String::new();
+        BufReader::new(client_side).read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_server_dispatch_and_graceful_shutdown() {
+        let (conn_tx, conn_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let stops = Arc::new(AtomicUsize::new(0));
+
+        let server = Server::new("2.0.0");
+        let handler = StubHandler { stops: stops.clone() };
+        let task = tokio::spawn(server.serve_with(MemoryTransport { incoming: conn_rx }, handler, async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let version = exchange(&conn_tx, &ControlCmd::QueryVersion).await.into_version();
+        assert_eq!(version.as_deref(), Some("2.0.0"));
+
+        let sessions = exchange(&conn_tx, &ControlCmd::QueryStatus).await.into_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].profile_name, "home");
+        assert_eq!(sessions[0].speed, TrafficSpeed { tx_bps: 7, rx_bps: 9 });
+
+        let bad_spec = SessionSpec {
+            wireguard: WireGuardSpec {
+                profile_name: String::from("bad"),
+                private_key: String::new(),
+                preshared_key: None,
+                peer_public_key: String::new(),
+                endpoint: None,
+                mtu: 1280,
+                address: String::from("bad"),
+                netmask: String::from("255.255.255.0"),
+                dns: Vec::new(),
+                allowed_ips: Vec::new(),
+                persistent_keepalive: None,
+            },
+            wstunnel: None,
+        };
+        let start_resp = exchange(&conn_tx, &ControlCmd::Start(Box::new(bad_spec))).await;
+        assert!(start_resp.into_ack().is_err());
+
+        let _ = shutdown_tx.send(());
+        task.await.unwrap().unwrap();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Wisp
+Comment=WireGuard and WebSocket tunnel client
+Exec=wisp
+Icon=wisp
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=false

@@ -1,125 +1,160 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
-use std::process::Command;
+use std::net::Ipv4Addr;
 
 use anyhow::{Context, Result};
 use tun::{AbstractDevice, AsyncDevice, Configuration};
 use wisp_helper_ctl::WireGuardSpec;
 
-/// RAII guard for the macOS `utun` interface and system routing table entries, owned exclusively by [`super::Engine`]
+/// Validated layer-3 interface parameters required to open a TUN device
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TunConfig {
+    pub(super) mtu: u16,
+
+    pub(super) address: Ipv4Addr,
+    pub(super) netmask: Ipv4Addr,
+}
+
+/// Immutable OS identifier of an opened TUN network interface
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TunInterface {
+    name: String,
+    index: u32,
+}
+
+/// Asynchronous TUN network interface owning the OS virtual device handle
 pub(super) struct TunDevice {
     dev: AsyncDevice,
-    iface: String,
-    routes: Vec<String>,
-    bypass_host: Option<(String, String)>,
+    iface: TunInterface,
 }
 
 impl TunDevice {
-    /// Opens and configures a macOS `utun` device and installs system routes for `spec.allowed_ips`
-    pub(super) fn open(spec: &WireGuardSpec, server_ip_to_bypass: Option<IpAddr>) -> Result<Self> {
-        let addr: Ipv4Addr = spec.address.parse().with_context(|| format!("invalid tunnel IPv4 address: {}", spec.address))?;
-        let netmask: Ipv4Addr = spec.netmask.parse().with_context(|| format!("invalid netmask: {}", spec.netmask))?;
-
+    /// Opens and configures an OS TUN interface using `cfg`
+    pub(super) fn open(cfg: &TunConfig) -> Result<Self> {
         let mut tun_cfg = Configuration::default();
-        tun_cfg
-            .address(addr)
-            .destination(addr)
-            .netmask(netmask)
-            .mtu(spec.mtu)
-            .platform_config(|p| {
-                // macOS utun prepends a 4-byte protocol information header on every read/write; let `tun` strip and prepend it
-                p.packet_information(true);
-                // Disable `tun`'s built-in 10.0.0.255 route so this guard manages and cleans up every route deterministically on Drop
-                p.enable_routing(false);
-            })
-            .up();
+        tun_cfg.address(cfg.address).netmask(cfg.netmask).mtu(cfg.mtu).up();
+        configure_platform(&mut tun_cfg, cfg)?;
 
-        let dev = tun::create_as_async(&tun_cfg).context("failed to create utun device (root privileges required)")?;
-        let iface = dev.tun_name().context("failed to read utun interface name")?;
+        let dev = tun::create_as_async(&tun_cfg).context("failed to create TUN device (administrator privileges required)")?;
+        let iface = read_interface(&dev)?;
 
-        // Split 0.0.0.0/0 into two /1 routes instead of replacing the macOS default gateway directly
-        let mut expanded_routes = Vec::new();
-        let mut has_full_tunnel = false;
-        for cidr in &spec.allowed_ips {
-            let trimmed = cidr.trim();
-            if trimmed == "0.0.0.0/0" {
-                has_full_tunnel = true;
-                expanded_routes.push("0.0.0.0/1".to_string());
-                expanded_routes.push("128.0.0.0/1".to_string());
-            } else if !trimmed.is_empty() {
-                if trimmed == "0.0.0.0/1" || trimmed == "128.0.0.0/1" {
-                    has_full_tunnel = true;
-                }
-                expanded_routes.push(trimmed.to_string());
-            }
-        }
+        log::info!("tun device ready, iface={}, index={}, ip={}, mtu={}", iface.name(), iface.index(), cfg.address, cfg.mtu);
 
-        // Under full-tunnel routing, pin the outer server IP to the physical default gateway to prevent routing loops
-        let mut bypass_host = None;
-        if has_full_tunnel
-            && let Some(IpAddr::V4(srv_ip)) = server_ip_to_bypass
-            && !srv_ip.is_loopback()
-            && let Some(gw) = Self::query_default_gateway()
-        {
-            let srv_str = srv_ip.to_string();
-            let status = Command::new("route").args(["-n", "add", "-host", &srv_str, &gw]).status();
-            if status.map(|s| s.success()).unwrap_or(false) {
-                log::info!("added bypass route for outer server, server={srv_str}, gateway={gw}");
-                bypass_host = Some((srv_str, gw));
-            }
-        }
-
-        for cidr in &expanded_routes {
-            let status = Command::new("route").args(["-n", "add", "-net", cidr, "-interface", &iface]).status();
-            if !status.map(|s| s.success()).unwrap_or(false) {
-                log::warn!("route add returned non-zero status, cidr={cidr}, iface={iface}");
-            }
-        }
-
-        log::info!("utun device and routes ready, iface={iface}, ip={}", spec.address);
-
-        Ok(Self {
-            dev,
-            iface,
-            routes: expanded_routes,
-            bypass_host,
-        })
+        Ok(Self { dev, iface })
     }
 
-    /// Reads a single raw IP packet from the `utun` interface
+    /// Returns the OS identifier of this TUN interface
+    pub(super) fn interface(&self) -> &TunInterface {
+        &self.iface
+    }
+
+    /// Reads a single raw IP packet from the TUN interface
     pub(super) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.dev.recv(buf).await
     }
 
-    /// Writes a single raw IP packet to the `utun` interface
+    /// Writes a single raw IP packet to the TUN interface
     pub(super) async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         self.dev.send(buf).await
     }
+}
 
-    fn query_default_gateway() -> Option<String> {
-        let out = Command::new("route").args(["-n", "get", "default"]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(gw) = trimmed.strip_prefix("gateway:") {
-                let gw = gw.trim();
-                if gw.parse::<Ipv4Addr>().is_ok() {
-                    return Some(gw.to_string());
-                }
-            }
-        }
-        None
+impl TunInterface {
+    /// Creates an OS interface identifier from its name and numeric index
+    pub(super) fn new(name: String, index: u32) -> Self {
+        Self { name, index }
+    }
+
+    /// Returns the OS interface name
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns the OS network interface index
+    pub(super) fn index(&self) -> u32 {
+        self.index
     }
 }
 
-impl Drop for TunDevice {
-    fn drop(&mut self) {
-        for cidr in &self.routes {
-            let _ = Command::new("route").args(["-n", "delete", "-net", cidr, "-interface", &self.iface]).status();
+impl TryFrom<&WireGuardSpec> for TunConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(spec: &WireGuardSpec) -> Result<Self> {
+        let address: Ipv4Addr = spec.address.trim().parse().with_context(|| format!("invalid tunnel IPv4 address: {}", spec.address))?;
+        let netmask: Ipv4Addr = spec.netmask.trim().parse().with_context(|| format!("invalid tunnel netmask: {}", spec.netmask))?;
+
+        Ok(Self {
+            address,
+            netmask,
+            mtu: spec.mtu,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_platform(tun_cfg: &mut Configuration, cfg: &TunConfig) -> Result<()> {
+    tun_cfg.destination(cfg.address).platform_config(|p| {
+        // macOS utun prepends a 4-byte protocol information header on every read/write; let `tun` strip and prepend it
+        p.packet_information(true);
+        // Disable `tun`'s built-in subnet route so TunnelRoutes controls all system routes explicitly
+        p.enable_routing(false);
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn configure_platform(_tun_cfg: &mut Configuration, _cfg: &TunConfig) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn configure_platform(tun_cfg: &mut Configuration, _cfg: &TunConfig) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to resolve helper executable path for wintun.dll")?;
+    let wintun_path = exe.with_file_name("wintun.dll");
+
+    // Do not set `destination` on Windows: `tun` 0.7 treats `destination` as an adapter default gateway
+    tun_cfg.tun_name("Wisp").platform_config(|p| {
+        p.wintun_file(wintun_path);
+    });
+    Ok(())
+}
+
+fn read_interface(dev: &AsyncDevice) -> Result<TunInterface> {
+    let name = dev.tun_name().context("failed to read TUN interface name")?;
+    let raw_index = dev.tun_index().context("failed to read TUN interface index")?;
+    let index = u32::try_from(raw_index).with_context(|| format!("invalid TUN interface index: {raw_index}"))?;
+
+    Ok(TunInterface::new(name, index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> WireGuardSpec {
+        WireGuardSpec {
+            profile_name: String::from("test"),
+            private_key: String::from("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            preshared_key: None,
+            peer_public_key: String::from("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="),
+            endpoint: Some(String::from("1.2.3.4:51820")),
+            mtu: 1280,
+            address: String::from("10.0.0.2"),
+            netmask: String::from("255.255.255.0"),
+            dns: Vec::new(),
+            allowed_ips: vec![String::from("0.0.0.0/0")],
+            persistent_keepalive: Some(25),
         }
-        if let Some((srv_ip, gw)) = &self.bypass_host {
-            let _ = Command::new("route").args(["-n", "delete", "-host", srv_ip, gw]).status();
-        }
-        log::info!("cleaned up utun routes, iface={}", self.iface);
+    }
+
+    #[test]
+    fn test_tun_config_from_wireguard_spec() {
+        let cfg = TunConfig::try_from(&sample_spec()).unwrap();
+        assert_eq!(cfg.address, Ipv4Addr::new(10, 0, 0, 2));
+        assert_eq!(cfg.netmask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(cfg.mtu, 1280);
+
+        let mut bad = sample_spec();
+        bad.address = String::from("invalid");
+        assert!(TunConfig::try_from(&bad).is_err());
     }
 }

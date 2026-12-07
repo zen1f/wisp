@@ -5,7 +5,7 @@ UI_BIN         := wisp
 HELPER_BIN     := wisp-helper
 DIST_DIR       := target/dist
 ICNS_FILE      := target/icons/AppIcon.icns
-TRAY_ICONS     := assets/icon_off.rgba assets/icon_connecting.rgba assets/icon_connected_udp.rgba assets/icon_connected_ws.rgba
+TRAY_ICONS     := assets/icon_tray.rgba
 
 MACOSX_DEPLOYMENT_TARGET ?= 12.0
 export MACOSX_DEPLOYMENT_TARGET
@@ -20,6 +20,10 @@ APP_DIR           := target/$(TARGET)/$(APP_NAME).app
 ifeq ($(TARGET),aarch64-apple-darwin)
 ARCH_LABEL        := arm64
 else ifeq ($(TARGET),x86_64-apple-darwin)
+ARCH_LABEL        := x86_64
+else ifeq ($(TARGET),aarch64-unknown-linux-gnu)
+ARCH_LABEL        := arm64
+else ifeq ($(TARGET),x86_64-unknown-linux-gnu)
 ARCH_LABEL        := x86_64
 else
 ARCH_LABEL        := $(TARGET)
@@ -39,6 +43,23 @@ DMG_NAME  := $(APP_NAME)-v$(APP_VERSION)-macos-$(ARCH_LABEL).dmg
 DMG_PATH  := $(DIST_DIR)/$(DMG_NAME)
 SHA_PATH  := $(DMG_PATH).sha256
 DMG_STAGE := target/dmg-stage-$(ARCH_LABEL)
+
+TARBALL_ROOT  := $(APP_NAME)-v$(APP_VERSION)-linux-$(ARCH_LABEL)
+TARBALL_NAME  := $(TARBALL_ROOT).tar.gz
+TARBALL_PATH  := $(DIST_DIR)/$(TARBALL_NAME)
+TARBALL_SHA   := $(TARBALL_PATH).sha256
+TARBALL_STAGE := target/linux-stage-$(ARCH_LABEL)
+
+ifeq ($(ARCH_LABEL),x86_64)
+DEB_ARCH := amd64
+else ifeq ($(ARCH_LABEL),aarch64)
+DEB_ARCH := arm64
+else
+DEB_ARCH := $(ARCH_LABEL)
+endif
+DEB_NAME := wisp_$(APP_VERSION)_$(DEB_ARCH).deb
+DEB_PATH := $(DIST_DIR)/$(DEB_NAME)
+DEB_SHA  := $(DEB_PATH).sha256
 
 SIGN_FLAGS := --force --sign "$(CODESIGN_IDENTITY)"
 ifneq ($(CODESIGN_IDENTITY),-)
@@ -76,7 +97,7 @@ endef
 export INFO_PLIST
 
 .DEFAULT_GOAL := help
-.PHONY: help lint test icons check-target build app dmg dmg-all run clean
+.PHONY: help lint test icons check-target build app dmg dmg-all tarball deb run clean
 
 help: ## Show available make targets
 	@echo "Usage: make <target> [TARGET=<triple>] [CODESIGN_IDENTITY=<id>]"
@@ -121,7 +142,7 @@ check-target:
 		fi; \
 	fi
 
-build: check-target $(TRAY_ICONS)
+build: check-target
 	@# Build UI and helper separately so Cargo feature unification does not pull server/tokio into wisp-app
 	cargo build --release $(CARGO_TARGET_FLAG) -p wisp-app
 	cargo build --release $(CARGO_TARGET_FLAG) -p wisp-helper
@@ -162,8 +183,50 @@ dmg-all: ## Build and package both arm64 and x86_64 .dmg images
 	$(MAKE) dmg TARGET=aarch64-apple-darwin
 	$(MAKE) dmg TARGET=x86_64-apple-darwin
 
+tarball: build ## Build Linux release binaries and package into .tar.gz + .sha256
+	@test -n "$(APP_VERSION)" && test -n "$(HELPER_VERSION)" || { echo "Failed to parse crate versions" >&2; exit 1; }
+	@set -euo pipefail; \
+	rm -rf "$(TARBALL_STAGE)" "$(TARBALL_PATH)" "$(TARBALL_SHA)"; \
+	mkdir -p "$(TARBALL_STAGE)/$(TARBALL_ROOT)" "$(DIST_DIR)"; \
+	install -m 755 "$(RELEASE_DIR)/$(UI_BIN)" "$(TARBALL_STAGE)/$(TARBALL_ROOT)/$(UI_BIN)"; \
+	install -m 755 "$(RELEASE_DIR)/$(HELPER_BIN)" "$(TARBALL_STAGE)/$(TARBALL_ROOT)/$(HELPER_BIN)"; \
+	install -m 644 "assets/wisp.desktop" "$(TARBALL_STAGE)/$(TARBALL_ROOT)/wisp.desktop"; \
+	install -m 644 "assets/AppIcon.png" "$(TARBALL_STAGE)/$(TARBALL_ROOT)/wisp.png"; \
+	tar -czf "$(TARBALL_PATH)" -C "$(TARBALL_STAGE)" "$(TARBALL_ROOT)"; \
+	rm -rf "$(TARBALL_STAGE)"; \
+	cd "$(DIST_DIR)"; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		sha256sum "$(TARBALL_NAME)" > "$(TARBALL_NAME).sha256"; \
+		sha256sum -c "$(TARBALL_NAME).sha256" >/dev/null; \
+	else \
+		shasum -a 256 "$(TARBALL_NAME)" > "$(TARBALL_NAME).sha256"; \
+		shasum -a 256 -c "$(TARBALL_NAME).sha256" >/dev/null; \
+	fi
+	@echo "Tarball created: $(TARBALL_PATH) ($$(du -h "$(TARBALL_PATH)" | awk '{print $$1}'))"
+	@echo "SHA-256: $$(awk '{print $$1}' "$(TARBALL_SHA)")"
+
+deb: build ## Build Linux release binaries and package into .deb + .sha256
+	@test -n "$(APP_VERSION)" && test -n "$(HELPER_VERSION)" || { echo "Failed to parse crate versions" >&2; exit 1; }
+	@set -euo pipefail; \
+	sh scripts/package-deb.sh \
+		--wisp "$(RELEASE_DIR)/$(UI_BIN)" \
+		--helper "$(RELEASE_DIR)/$(HELPER_BIN)" \
+		--arch "$(DEB_ARCH)" \
+		--version "$(APP_VERSION)" \
+		--out-dir "$(DIST_DIR)"; \
+	cd "$(DIST_DIR)"; \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		sha256sum "$(DEB_NAME)" > "$(DEB_NAME).sha256"; \
+		sha256sum -c "$(DEB_NAME).sha256" >/dev/null; \
+	else \
+		shasum -a 256 "$(DEB_NAME)" > "$(DEB_NAME).sha256"; \
+		shasum -a 256 -c "$(DEB_NAME).sha256" >/dev/null; \
+	fi
+	@echo "Deb created: $(DEB_PATH) ($$(du -h "$(DEB_PATH)" | awk '{print $$1}'))"
+	@echo "SHA-256: $$(awk '{print $$1}' "$(DEB_SHA)")"
+
 run: app ## Build and launch Wisp.app
 	open "$(APP_DIR)"
 
-clean: ## Remove packaged bundles, DMGs, and temporary icon caches
-	rm -rf target/$(APP_NAME).app target/*/$(APP_NAME).app $(DIST_DIR) target/icons target/dmg-stage-*
+clean: ## Remove packaged bundles, DMGs, tarballs, and temporary icon caches
+	rm -rf target/$(APP_NAME).app target/*/$(APP_NAME).app $(DIST_DIR) target/icons target/dmg-stage-* target/linux-stage-*

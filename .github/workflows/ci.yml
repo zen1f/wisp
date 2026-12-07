@@ -18,7 +18,11 @@ concurrency:
 
 jobs:
   check:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -32,10 +36,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: runner.os == 'macOS'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: make lint
+        shell: bash
+        run: |
+          cargo clippy -p wisp-helper-ctl --all-targets -- -D warnings
+          cargo clippy -p wisp-helper-ctl --features server --all-targets -- -D warnings
+          cargo clippy -p wisp-helper --all-targets -- -D warnings
+          cargo clippy -p wisp-app --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: make test
+        shell: bash
+        run: |
+          cargo test -p wisp-helper-ctl
+          cargo test -p wisp-helper-ctl --features server
+          cargo test -p wisp-helper
+          cargo test -p wisp-app

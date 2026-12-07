@@ -1,3 +1,4 @@
+mod route;
 mod tun;
 
 use std::net::{IpAddr, SocketAddr};
@@ -14,9 +15,19 @@ use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use wisp_helper_ctl::WireGuardSpec;
 
-use self::tun::TunDevice;
+pub(crate) use self::route::RoutePlan;
+use self::route::{HostAddrWatcher, TunnelRoutes};
+use self::tun::{TunConfig, TunDevice};
 
 const MAX_PKT: usize = 65535;
+
+/// Clean termination reason returned by [`Engine::run`]
+pub enum EngineExit {
+    /// Stopped normally due to cancellation
+    Cancelled,
+    /// Auto-stopped because a host network address change overlapped tunnel `allowed_ips`
+    NetworkConflict(String),
+}
 
 /// Lock-free atomic WireGuard transport counters updated by [`Engine`] and read by state reporting
 pub struct Metrics {
@@ -94,7 +105,7 @@ impl Metrics {
     }
 }
 
-/// WireGuard data-plane engine bridging the macOS `utun` interface with an encrypted UDP socket
+/// WireGuard data-plane engine bridging the OS TUN interface with an encrypted UDP socket
 pub struct Engine {
     spec: WireGuardSpec,
     target_endpoint: SocketAddr,
@@ -113,10 +124,22 @@ impl Engine {
         }
     }
 
-    /// Runs the `utun` and UDP packet loop along with protocol and speed timers until cancelled or a fatal I/O error occurs
-    pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
+    /// Runs the TUN and UDP packet loop along with protocol, speed, and host-network change watchers until cancelled or a fatal I/O error occurs
+    pub async fn run(&self, cancel: CancellationToken) -> Result<EngineExit> {
         let mut tunn = self.build_tunn()?;
-        let tun_dev = TunDevice::open(&self.spec, self.outer_server_ip)?;
+        let tun_cfg = TunConfig::try_from(&self.spec)?;
+        let route_plan = RoutePlan::from_allowed_ips(&self.spec.allowed_ips, self.outer_server_ip)?;
+
+        let tun_dev = TunDevice::open(&tun_cfg)?;
+        let _routes = TunnelRoutes::install(tun_dev.interface(), &route_plan)?;
+        let mut addr_watcher = match HostAddrWatcher::open() {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                log::warn!("host address change watcher unavailable, continuing without auto-disconnect: {err:#}");
+                None
+            }
+        };
+        let mut last_host_addrs = RoutePlan::snapshot_host_ipv4_addrs(Some(tun_cfg.address)).unwrap_or_default();
 
         let bind_addr = if self.target_endpoint.ip().is_loopback() {
             "127.0.0.1:0"
@@ -151,14 +174,34 @@ impl Engine {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    log::info!("wireguard engine cancelled, releasing utun device and routes");
-                    return Ok(());
+                    log::info!("wireguard engine cancelled, releasing tun device and routes");
+                    return Ok(EngineExit::Cancelled);
+                }
+                res = wait_host_addr_change(addr_watcher.as_ref()) => {
+                    match res {
+                        Ok(()) => {
+                            if let Ok(current) = RoutePlan::snapshot_host_ipv4_addrs(Some(tun_cfg.address))
+                                && current != last_host_addrs
+                            {
+                                last_host_addrs = current;
+                                if let Err(conflict) = RoutePlan::check_allowed_ips_against_addrs(&self.spec.allowed_ips, &last_host_addrs) {
+                                    let reason = format!("{conflict:#}");
+                                    log::warn!("host network changed into tunnel subnet, auto-stopping: {reason}");
+                                    return Ok(EngineExit::NetworkConflict(reason));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!("host address watcher failed, disabling auto-disconnect: {err:#}");
+                            addr_watcher = None;
+                        }
+                    }
                 }
                 r = tun_dev.recv(&mut tun_buf) => {
                     let n = match r {
                         Ok(n) if n > 0 => n,
                         Ok(_) => continue,
-                        Err(e) => return Err(anyhow!("failed to read from utun device: {e}")),
+                        Err(e) => return Err(anyhow!("failed to read from tun device: {e}")),
                     };
                     match tunn.encapsulate(&tun_buf[..n], &mut enc_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
@@ -260,5 +303,12 @@ impl Engine {
         };
 
         Ok(Tunn::new(StaticSecret::from(priv_key), PublicKey::from(pub_key), psk, self.spec.persistent_keepalive, 0, None))
+    }
+}
+
+async fn wait_host_addr_change(watcher: Option<&HostAddrWatcher>) -> Result<()> {
+    match watcher {
+        Some(watcher) => watcher.wait_change().await,
+        None => std::future::pending().await,
     }
 }

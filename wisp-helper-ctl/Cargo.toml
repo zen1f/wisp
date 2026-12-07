@@ -1,6 +1,6 @@
 [package]
 name = "wisp-helper-ctl"
-version = "1.0.0"
+version = "1.1.0"
 edition.workspace = true
 license.workspace = true
 
@@ -10,9 +10,23 @@ server = ["dep:tokio"]
 
 [dependencies]
 anyhow = "1.0"
-libc = "0.2"
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = "2.5"
-tokio = { version = "1", features = ["macros", "net", "io-util", "rt", "signal", "sync"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "io-util", "rt", "sync"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

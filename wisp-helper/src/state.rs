@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use wisp_helper_ctl::{ServiceStatus, Snapshot, TrafficSpeed};
+use wisp_helper_ctl::{ComponentStatus, SessionStatus, TrafficSpeed, TunnelComponent};
 
 use crate::transport::wireguard;
 
 /// Shared session state store aggregating subsystem statuses with atomic WireGuard transport metrics
 pub struct StateStore {
-    services: RwLock<HashMap<String, ServiceStatus>>,
+    components: RwLock<BTreeMap<TunnelComponent, ComponentStatus>>,
     wg_metrics: Arc<wireguard::Metrics>,
     wstunnel_enabled: AtomicBool,
     profile_name: RwLock<String>,
@@ -20,7 +20,7 @@ impl StateStore {
     /// Creates a state store bound to `wg_metrics`
     pub fn new(wg_metrics: Arc<wireguard::Metrics>) -> Self {
         Self {
-            services: RwLock::new(HashMap::new()),
+            components: RwLock::new(BTreeMap::new()),
             wg_metrics,
             wstunnel_enabled: AtomicBool::new(false),
             profile_name: RwLock::new("default".to_string()),
@@ -37,30 +37,26 @@ impl StateStore {
         *self.endpoint_display.write().unwrap() = endpoint_display.to_string();
     }
 
-    /// Updates the operational status of a named subsystem
-    pub fn set_status(&self, name: &str, status: ServiceStatus) {
-        self.services.write().unwrap().insert(name.to_string(), status);
+    /// Updates the operational status of a tunnel subsystem component
+    pub fn set_status(&self, component: TunnelComponent, status: ComponentStatus) {
+        self.components.write().unwrap().insert(component, status);
     }
 
-    /// Reads the latest kernel-sampled upload and download rates
-    pub fn speed(&self) -> TrafficSpeed {
-        TrafficSpeed {
-            tx_bps: self.wg_metrics.tx_bps(),
-            rx_bps: self.wg_metrics.rx_bps(),
-        }
-    }
-
-    /// Captures a consistent snapshot of the current tunnel session
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            services: self.services.read().unwrap().clone(),
+    /// Captures a consistent operational status of the current tunnel session
+    pub fn status(&self) -> SessionStatus {
+        SessionStatus {
+            tunnel_ip: self.tunnel_ip.read().unwrap().clone(),
+            profile_name: self.profile_name.read().unwrap().clone(),
+            endpoint_display: self.endpoint_display.read().unwrap().clone(),
+            wstunnel_enabled: self.wstunnel_enabled.load(Ordering::Relaxed),
+            speed: TrafficSpeed {
+                tx_bps: self.wg_metrics.tx_bps(),
+                rx_bps: self.wg_metrics.rx_bps(),
+            },
             tx_bytes: self.wg_metrics.tx_bytes(),
             rx_bytes: self.wg_metrics.rx_bytes(),
-            wstunnel_enabled: self.wstunnel_enabled.load(Ordering::Relaxed),
-            profile_name: self.profile_name.read().unwrap().clone(),
-            tunnel_ip: self.tunnel_ip.read().unwrap().clone(),
-            endpoint_display: self.endpoint_display.read().unwrap().clone(),
             last_handshake_secs: self.wg_metrics.last_handshake_secs(),
+            components: self.components.read().unwrap().clone(),
         }
     }
 }

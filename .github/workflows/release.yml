@@ -10,23 +10,39 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Read and verify version
+        id: version
+        run: |
+          APP_VERSION="$(awk -F'"' '/^\[package\]/{s=1;next} /^\[/{s=0} s&&/^version[[:space:]]*=/{print $2;exit}' wisp-app/Cargo.toml)"
+          if [ -z "${APP_VERSION}" ]; then
+            echo "Failed to parse version from wisp-app/Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION}" != "${APP_VERSION}" ]; then
+              echo "Tag version (${TAG_VERSION}) does not match wisp-app/Cargo.toml (${APP_VERSION})" >&2
+              exit 1
+            fi
+          fi
+          echo "value=${APP_VERSION}" >> "${GITHUB_OUTPUT}"
+
+  build-macos:
+    needs: verify
     runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
-      - name: Verify release tag matches wisp-app version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          APP_VERSION="$(awk -F'"' '/^\[package\]/{s=1;next} /^\[/{s=0} s&&/^version[[:space:]]*=/{print $2;exit}' wisp-app/Cargo.toml)"
-          if [ "${TAG_VERSION}" != "${APP_VERSION}" ]; then
-            echo "Tag version (${TAG_VERSION}) does not match wisp-app/Cargo.toml (${APP_VERSION})" >&2
-            exit 1
-          fi
 
       - name: Install Rust toolchain (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -51,18 +67,149 @@ jobs:
           vtool -show-build target/x86_64-apple-darwin/Wisp.app/Contents/MacOS/Wisp
           ls -lh target/dist
 
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wisp-macos
+          path: target/dist/*
+
+  build-linux:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: rust:1-bookworm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install clippy component
+        run: rustup component add clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.target }}
+
+      - name: Run Clippy lints and unit tests
+        run: |
+          make lint
+          make test
+
+      - name: Build Linux .deb and .tar.gz packages
+        run: |
+          make deb TARGET=${{ matrix.target }}
+          make tarball TARGET=${{ matrix.target }}
+
+      - name: List built artifacts
+        run: ls -lh target/dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wisp-linux-${{ matrix.deb_arch }}
+          path: target/dist/*
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy lints and unit tests
+        shell: bash
+        run: |
+          cargo clippy -p wisp-helper-ctl --all-targets -- -D warnings
+          cargo clippy -p wisp-helper-ctl --features server --all-targets -- -D warnings
+          cargo clippy -p wisp-helper --all-targets -- -D warnings
+          cargo clippy -p wisp-app --all-targets -- -D warnings
+          cargo test -p wisp-helper-ctl
+          cargo test -p wisp-helper-ctl --features server
+          cargo test -p wisp-helper
+          cargo test -p wisp-app
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --release -p wisp-app
+          cargo build --release -p wisp-helper
+
+      - name: Fetch wintun.dll and package Windows .zip
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageName = "Wisp-v$env:APP_VERSION-windows-x86_64"
+          $stageDir = Join-Path "target\windows-stage" $stageName
+          $distDir = "target\dist"
+          $zipName = "$stageName.zip"
+          $zipPath = Join-Path $distDir $zipName
+          $shaPath = "$zipPath.sha256"
+
+          $wintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          $wintunDir = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
+          $expectedHash = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip
+          $actualHash = (Get-FileHash -Algorithm SHA256 -Path $wintunZip).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "wintun.zip SHA-256 mismatch: expected $expectedHash, got $actualHash"
+          }
+
+          Expand-Archive -Path $wintunZip -DestinationPath $wintunDir -Force
+          New-Item -ItemType Directory -Path $stageDir, $distDir -Force | Out-Null
+
+          Copy-Item -LiteralPath "target\release\wisp.exe" -Destination (Join-Path $stageDir "wisp.exe") -Force
+          Copy-Item -LiteralPath "target\release\wisp-helper.exe" -Destination (Join-Path $stageDir "wisp-helper.exe") -Force
+          Copy-Item -LiteralPath (Join-Path $wintunDir "wintun\bin\amd64\wintun.dll") -Destination (Join-Path $stageDir "wintun.dll") -Force
+
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          Set-Content -Path $shaPath -Value "$zipHash  $zipName" -Encoding ascii
+          Get-ChildItem $distDir
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: wisp-windows
+          path: target/dist/*
+
+  publish:
+    needs: [build-macos, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wisp-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify release files
+        run: ls -lh dist
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          files: |
-            target/dist/*.dmg
-            target/dist/*.dmg.sha256
-
-      - name: Upload workflow artifacts (manual dispatch)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: wisp-macos-dmg
-          path: target/dist/*
+          files: dist/*

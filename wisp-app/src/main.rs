@@ -1,180 +1,247 @@
-//! Native macOS menu bar client for Wisp handling configuration persistence, profile import, and UI interaction
-//!
-//! Depends only on the lightweight [`wisp_helper_ctl::Client`] without a Tokio runtime or networking stack;
-//! drives the macOS `AppKit` event loop on the main thread and supports `--version` and `--import` CLI modes
+//! Cross-platform Wisp desktop client binary supporting `--version`, `--import`, `--settings`, and resident status bar UI modes
 
-mod config;
-mod controller;
-mod views;
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use anyhow::Result;
-use log::{Level, LevelFilter, Metadata, Record};
-use wisp_helper_ctl::Client;
+use anyhow::{Context, Result, anyhow};
+use tray_icon::menu::MenuEvent;
+use winit::application::ApplicationHandler;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::WindowId;
+use wisp_app::config::{ImportConflictPolicy, ImportOutcome};
+use wisp_app::controller::{
+    AppDaemonController, AppKernel, AppLanguageController, AppLogController, AppTunnelController, FileProfileCatalogController, FileSettingsController,
+};
+use wisp_app::storage::ProfileStore;
+use wisp_app::system::{
+    AppLogger, EXIT_CODE_CANCELLED, EXIT_CODE_SAVED, InstanceLock, LogFiles, SubprocessSettingsLauncher, default_app_log_path, trim_memory,
+};
+use wisp_app::ui::menu::{DaemonMenu, LogMenu, MenuBar, TunnelMenu};
+use wisp_app::ui::settings_window::{SettingsWindow, SettingsWindowResult};
+use wisp_app::ui::{AppEvent, SettingsPage};
+use wisp_helper_ctl::{Client, Daemon};
 
-use self::config::ProfileStore;
-use self::controller::Controller;
-use self::views::MenuBarView;
-
-pub(crate) fn app_log_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join("Library/Logs/Wisp/app.log")
-    } else {
-        PathBuf::from("/tmp/wisp-app.log")
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchMode {
+    Ui,
+    Version,
+    Settings(SettingsPage),
+    Import(PathBuf),
 }
 
-struct LogFile {
-    path: PathBuf,
-    handle: Option<(u64, fs::File)>,
+struct UiApp {
+    kernel: Arc<Mutex<AppKernel>>,
+    menu_bar: MenuBar,
+    next_poll: Instant,
 }
 
-impl LogFile {
-    fn open(path: PathBuf) -> Self {
-        let mut lf = Self { path, handle: None };
-        let _ = lf.ensure_open();
-        lf
+impl ApplicationHandler<AppEvent> for UiApp {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::Init | StartCause::ResumeTimeReached { .. }) {
+            self.menu_bar.refresh();
+            self.next_poll = Instant::now() + self.menu_bar.poll_interval();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_poll));
     }
 
-    fn ensure_open(&mut self) -> Option<&mut fs::File> {
-        let current_ino = fs::metadata(&self.path).ok().map(|m| m.ino());
-        let needs_reopen = match (&self.handle, current_ino) {
-            (Some((cached_ino, _)), Some(ino)) => *cached_ino != ino,
-            _ => true,
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::MenuClicked(menu_id) => {
+                if self.menu_bar.on_click(&menu_id) {
+                    self.menu_bar.shutdown();
+                    event_loop.exit();
+                    return;
+                }
+            }
+            AppEvent::StateChanged => {
+                self.menu_bar.refresh();
+            }
+            AppEvent::SettingsSaved => {
+                if let Ok(mut guard) = self.kernel.lock()
+                    && let Err(err) = guard.reload_after_settings_saved()
+                {
+                    log::warn!("failed to reload after settings save: {err:#}");
+                }
+                self.menu_bar.refresh();
+            }
+            AppEvent::SettingsClosed => {
+                if let Ok(mut guard) = self.kernel.lock()
+                    && let Err(err) = guard.reload_profiles()
+                {
+                    log::warn!("failed to reload profiles after settings close: {err:#}");
+                }
+                self.menu_bar.refresh();
+            }
+            AppEvent::TunnelStartFailed(reason) => {
+                self.menu_bar.notify_connect_failed(&reason);
+            }
+        }
+
+        self.next_poll = Instant::now() + self.menu_bar.poll_interval();
+        trim_memory();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_poll));
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+}
+
+impl LaunchMode {
+    fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self> {
+        let mut iter = args.into_iter();
+        let Some(first) = iter.next() else {
+            return Ok(Self::Ui);
         };
 
-        if needs_reopen {
-            self.handle = None;
-            if let Some(dir) = self.path.parent() {
-                fs::create_dir_all(dir).ok()?;
+        if first == "--version" || first == "-V" {
+            return Ok(Self::Version);
+        }
+        if first == "--settings" || first == "--settings=tunnels" {
+            return Ok(Self::Settings(SettingsPage::Tunnels));
+        }
+        if first == "--settings=general" {
+            return Ok(Self::Settings(SettingsPage::General));
+        }
+        if first == "--import" {
+            let path = iter.next().ok_or_else(|| anyhow!("missing path argument for --import"))?;
+            return Ok(Self::Import(PathBuf::from(path)));
+        }
+
+        Err(anyhow!("unknown argument: {first}"))
+    }
+}
+
+fn main() -> ExitCode {
+    let mode = match LaunchMode::parse(env::args().skip(1)) {
+        Ok(mode) => mode,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "wisp: {err:#}");
+            return ExitCode::from(1);
+        }
+    };
+
+    match mode {
+        LaunchMode::Version => {
+            let _ = writeln!(io::stdout(), "wisp {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        LaunchMode::Import(path) => {
+            AppLogger::init_for_cli();
+            match run_import(path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    log::error!("profile import failed: {err:#}");
+                    ExitCode::from(1)
+                }
             }
-            let file = OpenOptions::new().create(true).append(true).open(&self.path).ok()?;
-            let ino = file.metadata().ok()?.ino();
-            self.handle = Some((ino, file));
         }
-
-        self.handle.as_mut().map(|(_, file)| file)
-    }
-
-    fn write_line(&mut self, line: &str) {
-        if let Some(file) = self.ensure_open() {
-            let _ = file.write_all(line.as_bytes());
+        LaunchMode::Settings(page) => {
+            AppLogger::init_for_cli();
+            run_settings(page)
         }
-    }
-}
-
-struct SimpleLogger {
-    file: Option<Mutex<LogFile>>,
-}
-
-impl SimpleLogger {
-    fn init_for_ui() {
-        let file = Some(Mutex::new(LogFile::open(app_log_path())));
-        let _ = log::set_boxed_logger(Box::new(Self { file }));
-        log::set_max_level(LevelFilter::Info);
-    }
-
-    fn init_for_cli() {
-        let _ = log::set_boxed_logger(Box::new(Self { file: None }));
-        log::set_max_level(LevelFilter::Info);
-    }
-
-    // Re-query timezone rules per log line so DST transitions stay accurate and timestamps match the helper log format
-    fn format_local_timestamp() -> String {
-        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let secs = since_epoch.as_secs() as libc::time_t;
-        let millis = since_epoch.subsec_millis();
-
-        // SAFETY: `localtime_r` writes exclusively into the caller-supplied `tm`; a zeroed `tm` is a valid output buffer
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-            return secs.to_string();
-        }
-
-        let offset_minutes = tm.tm_gmtoff / 60;
-        let sign = if offset_minutes < 0 { '-' } else { '+' };
-        let abs = offset_minutes.abs();
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{millis:03}{sign}{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            abs / 60,
-            abs % 60,
-        )
-    }
-}
-
-impl log::Log for SimpleLogger {
-    fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= Level::Info
-    }
-
-    fn log(&self, record: &Record) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let line = format!("{} {:<5} {}\n", Self::format_local_timestamp(), record.level(), record.args());
-        if let Some(mutex) = &self.file {
-            if let Ok(mut f) = mutex.lock() {
-                f.write_line(&line);
+        LaunchMode::Ui => {
+            AppLogger::init_for_ui(default_app_log_path());
+            log::info!("wisp ui started, version={}", env!("CARGO_PKG_VERSION"));
+            match run_ui() {
+                Ok(()) => {
+                    log::info!("wisp ui exited cleanly");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    log::error!("wisp ui fatal exit: {err:#}");
+                    ExitCode::from(1)
+                }
             }
-        } else {
-            let _ = io::stderr().write_all(line.as_bytes());
         }
     }
+}
 
-    fn flush(&self) {}
+fn run_import(import_path: PathBuf) -> Result<()> {
+    let mut store = ProfileStore::open()?;
+    let ImportOutcome::Imported(profile) = store.import_file(&import_path, None, ImportConflictPolicy::Overwrite)? else {
+        return Err(anyhow!("unexpected import conflict during overwrite"));
+    };
+    log::info!("imported wireguard profile, name={}, dir={}", profile.name(), store.config_dir().display());
+    Ok(())
+}
+
+fn run_settings(page: SettingsPage) -> ExitCode {
+    let store = match ProfileStore::open() {
+        Ok(store) => Arc::new(Mutex::new(store)),
+        Err(err) => {
+            log::error!("failed to open profile store: {err:#}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let settings = Box::new(FileSettingsController::new(Arc::clone(&store)));
+    let profiles = Box::new(FileProfileCatalogController::new(store, Client::new()));
+
+    match SettingsWindow::run(page, settings, profiles) {
+        Ok(SettingsWindowResult::Saved) => ExitCode::from(EXIT_CODE_SAVED as u8),
+        Ok(SettingsWindowResult::Cancelled) => ExitCode::from(EXIT_CODE_CANCELLED as u8),
+        Err(err) => {
+            log::error!("settings window failed: {err:#}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_ui() -> Result<()> {
+    let Some(_instance_lock) = InstanceLock::acquire_default()? else {
+        log::info!("another wisp instance is already running, exiting");
+        return Ok(());
+    };
+
+    let event_loop = build_event_loop()?;
+
+    let waker = event_loop.create_proxy();
+    let menu_waker = waker.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        let _ = menu_waker.send_event(AppEvent::MenuClicked(event.id));
+    })));
+
     let store = ProfileStore::open()?;
-    let client = Client::new()?;
-    let controller = Controller::new(store, client);
-    MenuBarView::new(controller)?.run()
+    let daemon = Daemon::new()?;
+    let client = Client::new();
+    let logs = LogFiles::new(daemon.log_path().to_path_buf(), default_app_log_path());
+    let kernel = Arc::new(Mutex::new(AppKernel::new(store, daemon, client, logs, Some(waker.clone()))));
+
+    let tunnel_menu = TunnelMenu::new(Box::new(AppTunnelController::new(Arc::clone(&kernel))));
+    let daemon_menu = DaemonMenu::new(Box::new(AppDaemonController::new(Arc::clone(&kernel))));
+    let log_menu = LogMenu::new(Box::new(AppLogController::new(Arc::clone(&kernel))));
+    let language_ctrl = Box::new(AppLanguageController::new(Arc::clone(&kernel)));
+    let launcher = Box::new(SubprocessSettingsLauncher::new(waker));
+
+    let menu_bar = MenuBar::new(tunnel_menu, daemon_menu, log_menu, language_ctrl, launcher)?;
+    trim_memory();
+
+    let mut app = UiApp {
+        kernel,
+        menu_bar,
+        next_poll: Instant::now(),
+    };
+    event_loop.run_app(&mut app).context("failed to run desktop event loop")
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
+fn build_event_loop() -> Result<EventLoop<AppEvent>> {
+    let mut builder = EventLoop::<AppEvent>::with_user_event();
 
-    if args.get(1).is_some_and(|arg| arg == "--version" || arg == "-V") {
-        io::stdout().write_all(format!("wisp {}\n", env!("CARGO_PKG_VERSION")).as_bytes())?;
-        return Ok(());
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Accessory);
     }
 
-    if args.len() >= 3 && args[1] == "--import" {
-        SimpleLogger::init_for_cli();
-        let import_path = PathBuf::from(&args[2]);
-        let mut store = ProfileStore::open()?;
-        let existing_ws = Some(store.load_active().wstunnel);
-        let cfg = store.import_file(&import_path, existing_ws)?;
-        store.save_active(&cfg)?;
-        log::info!("imported wireguard profile, name={}, path={}", cfg.wireguard.name, store.active_path().display());
-        return Ok(());
-    }
-
-    SimpleLogger::init_for_ui();
-    log::info!("wisp ui started, version={}", env!("CARGO_PKG_VERSION"));
-    match run_ui() {
-        Ok(()) => {
-            log::info!("wisp ui exited cleanly");
-            Ok(())
-        }
-        Err(e) => {
-            log::error!("wisp ui fatal exit: {e:#}");
-            Err(e)
-        }
-    }
+    builder.build().context("failed to build desktop event loop")
 }
 
 #[cfg(test)]
@@ -182,26 +249,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_log_file_survives_truncation_and_unlink() {
-        let dir = env::temp_dir().join(format!("wisp-log-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("app.log");
-
-        let mut lf = LogFile::open(path.clone());
-        lf.write_line("first\n");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
-
-        // In-place truncation keeps the inode and O_APPEND writes cleanly from offset 0
-        OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "");
-        lf.write_line("after-truncate\n");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "after-truncate\n");
-
-        // External deletion (unlink) is detected via inode mismatch and recovered automatically
-        fs::remove_file(&path).unwrap();
-        lf.write_line("after-unlink\n");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "after-unlink\n");
-
-        let _ = fs::remove_dir_all(&dir);
+    fn test_launch_mode_parse() {
+        assert_eq!(LaunchMode::parse(Vec::<String>::new()).unwrap(), LaunchMode::Ui);
+        assert_eq!(LaunchMode::parse(vec!["--version".into()]).unwrap(), LaunchMode::Version);
+        assert_eq!(LaunchMode::parse(vec!["-V".into()]).unwrap(), LaunchMode::Version);
+        assert_eq!(LaunchMode::parse(vec!["--settings".into()]).unwrap(), LaunchMode::Settings(SettingsPage::Tunnels));
+        assert_eq!(LaunchMode::parse(vec!["--settings=tunnels".into()]).unwrap(), LaunchMode::Settings(SettingsPage::Tunnels));
+        assert_eq!(LaunchMode::parse(vec!["--settings=general".into()]).unwrap(), LaunchMode::Settings(SettingsPage::General));
+        assert_eq!(LaunchMode::parse(vec!["--import".into(), "/tmp/wg0.conf".into()]).unwrap(), LaunchMode::Import(PathBuf::from("/tmp/wg0.conf")));
+        assert!(LaunchMode::parse(vec!["--import".into()]).is_err());
+        assert!(LaunchMode::parse(vec!["--bad".into()]).is_err());
     }
 }
