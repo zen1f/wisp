@@ -153,7 +153,7 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::{TrafficSpeed, WireGuardSpec};
+    use crate::{ConnectionState, TrafficSpeed, WireGuardSpec};
 
     struct MemoryTransport {
         incoming: mpsc::Receiver<DuplexStream>,
@@ -194,6 +194,7 @@ mod tests {
                 profile_name: String::from("home"),
                 endpoint_display: String::from("UDP (example.com:51820)"),
                 wstunnel_enabled: false,
+                connection_state: ConnectionState::Connected,
                 speed: TrafficSpeed { tx_bps: 7, rx_bps: 9 },
                 tx_bytes: 0,
                 rx_bytes: 0,

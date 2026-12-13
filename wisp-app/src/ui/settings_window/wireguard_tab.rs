@@ -1,13 +1,13 @@
 //! Multi-tunnel master-detail view (Proposal A): left floating profile card with `+/-` toolbar, right WireGuard/WebSocket cards, and modal dialogs
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{Align2, Area, Color32, CornerRadius, FontId, Id, Key, Margin, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rfd::FileDialog;
-use wisp_helper_ctl::DaemonStatus;
+use wisp_helper_ctl::{ConnectionState, DaemonStatus};
 
 use super::fonts::SystemFontBundle;
 use super::icon::Glyph;
@@ -54,7 +54,7 @@ enum ActiveModal {
 pub trait ProfileCatalogController {
     fn daemon_status(&self) -> DaemonStatus;
     fn list_profiles(&self) -> BTreeMap<String, TunnelProfile>;
-    fn running_profiles(&self) -> BTreeSet<String>;
+    fn active_profile_states(&self) -> BTreeMap<String, ConnectionState>;
     fn profile_path(&self, name: &str) -> Option<PathBuf>;
     fn import_profile(&mut self, path: &Path, policy: ImportConflictPolicy) -> Result<ImportOutcome>;
     fn delete_profile(&mut self, name: &str) -> Result<()>;
@@ -66,7 +66,7 @@ pub trait ProfileCatalogController {
 
 /// Multi-profile state driving the Proposal A tunnel management window
 pub struct WireGuardTab {
-    running: BTreeSet<String>,
+    running: BTreeMap<String, ConnectionState>,
     profiles: BTreeMap<String, TunnelProfile>,
     ws_drafts: BTreeMap<String, WstunnelDraft>,
     daemon_status: DaemonStatus,
@@ -79,8 +79,8 @@ pub struct WireGuardTab {
 }
 
 impl WireGuardTab {
-    /// Initializes profile state from persisted `profiles`, currently `running` tunnel names, and `daemon_status`
-    pub fn new(profiles: BTreeMap<String, TunnelProfile>, running: BTreeSet<String>, daemon_status: DaemonStatus) -> Self {
+    /// Initializes profile state from persisted `profiles`, active tunnel states, and `daemon_status`
+    pub fn new(profiles: BTreeMap<String, TunnelProfile>, running: BTreeMap<String, ConnectionState>, daemon_status: DaemonStatus) -> Self {
         let selected = profiles.keys().next().cloned();
         let ws_drafts = profiles.iter().map(|(name, cfg)| (name.clone(), WstunnelDraft::from(&cfg.wstunnel))).collect();
         Self {
@@ -106,9 +106,9 @@ impl WireGuardTab {
         self.dirty_saved
     }
 
-    /// Refreshes the running tunnel set and helper daemon readiness status
+    /// Refreshes the active tunnel states and helper daemon readiness status
     pub fn refresh_status(&mut self, catalog: &dyn ProfileCatalogController) {
-        self.running = catalog.running_profiles();
+        self.running = catalog.active_profile_states();
         self.daemon_status = catalog.daemon_status();
     }
 
@@ -169,7 +169,7 @@ impl WireGuardTab {
         let mut clicked_profile = None;
 
         let selected_name = self.selected.clone();
-        let can_delete = selected_name.as_deref().is_some_and(|n| !self.running.contains(n) && !self.busy.contains_key(n));
+        let can_delete = selected_name.as_deref().is_some_and(|n| !self.running.contains_key(n) && !self.busy.contains_key(n));
         let profile_count = self.profiles.len();
 
         theme.card_frame(Margin::ZERO).show(ui, |ui| {
@@ -199,9 +199,9 @@ impl WireGuardTab {
                                 let row_w = (width - 16.0).max(120.0);
                                 for (name, cfg) in &self.profiles {
                                     let is_selected = selected_name.as_deref() == Some(name.as_str());
-                                    let is_running = self.running.contains(name);
+                                    let conn_state = self.running.get(name).copied();
                                     let ws_enabled = self.ws_drafts.get(name).map_or(cfg.wstunnel.enabled, |d| d.enabled);
-                                    if paint_profile_row(ui, theme, row_w, name, &cfg.wireguard.address, is_running, ws_enabled, is_selected) {
+                                    if paint_profile_row(ui, theme, row_w, name, &cfg.wireguard.address, conn_state, ws_enabled, is_selected) {
                                         clicked_profile = Some(name.clone());
                                     }
                                     ui.add_space(2.0);
@@ -259,7 +259,7 @@ impl WireGuardTab {
                 return;
             };
 
-            let is_running = self.running.contains(&name);
+            let is_running = self.running.contains_key(&name);
             let inner_w = (width - f32::from(CARD_PAD) * 2.0).max(200.0);
 
             let mut toggle_connect = false;
@@ -402,7 +402,7 @@ impl WireGuardTab {
                         Ok(()) => {
                             self.profiles = catalog.list_profiles();
                             self.ws_drafts.remove(&name);
-                            self.running = catalog.running_profiles();
+                            self.running = catalog.active_profile_states();
                             self.selected = self.profiles.keys().next().cloned();
                             self.dirty_saved = true;
                             self.error_message = None;
@@ -464,7 +464,7 @@ impl WireGuardTab {
                 existing_name,
                 suggested_name,
             } => {
-                let is_running = self.running.contains(&existing_name) || self.busy.contains_key(&existing_name);
+                let is_running = self.running.contains_key(&existing_name) || self.busy.contains_key(&existing_name);
                 let mut chosen_policy: Option<ImportConflictPolicy> = None;
 
                 Area::new(Id::unique("wisp_import_conflict_modal")).order(Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
@@ -545,7 +545,8 @@ impl WireGuardTab {
         let mut toggle_connect = false;
         let mut open_config = false;
         let palette = theme.palette;
-        let is_running = self.running.contains(name);
+        let conn_state = self.running.get(name).copied();
+        let is_running = conn_state.is_some();
         let busy = self.busy.get(name).copied();
         let connect_enabled = is_running || self.daemon_status == DaemonStatus::Ready;
         let disabled_hint = (!connect_enabled).then_some(match self.daemon_status {
@@ -578,11 +579,13 @@ impl WireGuardTab {
             let right_w = connect_btn.measure(ui) + 6.0 + open_btn.measure(ui);
             let left_w = (inner_w - right_w - 8.0).max(100.0);
 
-            let (badge_label, badge_bg, badge_fg) = match busy {
-                Some(BusyAction::Connecting) => (msg.profile_connecting_badge, palette.accent_soft, palette.accent),
-                Some(BusyAction::Disconnecting) => (msg.profile_disconnecting_badge, palette.accent_soft, palette.accent),
-                None if is_running => (msg.profile_running_badge, palette.green_soft, palette.green),
-                None => (msg.profile_idle_badge, palette.control, palette.secondary),
+            let (badge_label, badge_bg, badge_fg) = match (busy, conn_state) {
+                (Some(BusyAction::Connecting), _) => (msg.profile_connecting_badge, palette.accent_soft, palette.accent),
+                (Some(BusyAction::Disconnecting), _) => (msg.profile_disconnecting_badge, palette.accent_soft, palette.accent),
+                (None, Some(ConnectionState::Connected)) => (msg.profile_running_badge, palette.green_soft, palette.green),
+                (None, Some(ConnectionState::Connecting)) => (msg.profile_connecting_badge, palette.accent_soft, palette.accent),
+                (None, Some(ConnectionState::Reconnecting)) => (msg.profile_reconnecting_badge, palette.danger_bg, palette.danger),
+                (None, None) => (msg.profile_idle_badge, palette.control, palette.secondary),
             };
             let badge_w = measure_status_badge(ui, badge_label);
 
@@ -775,7 +778,16 @@ fn form_row(ui: &mut Ui, theme: &Theme, inner_w: f32, label: &str, value: &mut S
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_profile_row(ui: &mut Ui, theme: &Theme, width: f32, name: &str, address: &str, running: bool, ws_enabled: bool, selected: bool) -> bool {
+fn paint_profile_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    width: f32,
+    name: &str,
+    address: &str,
+    conn_state: Option<ConnectionState>,
+    ws_enabled: bool,
+    selected: bool,
+) -> bool {
     let palette = theme.palette;
     let (rect, response) = ui.allocate_exact_size(vec2(width, PROFILE_ROW_HEIGHT), Sense::click());
 
@@ -797,7 +809,12 @@ fn paint_profile_row(ui: &mut Ui, theme: &Theme, width: f32, name: &str, address
 
         let top_row_y = rect.top() + 15.0;
         let dot_center = pos2(rect.left() + 13.0, top_row_y);
-        let dot_color = if running { palette.green } else { palette.switch_off };
+        let dot_color = match conn_state {
+            Some(ConnectionState::Connected) => palette.green,
+            Some(ConnectionState::Connecting) => palette.accent,
+            Some(ConnectionState::Reconnecting) => palette.danger,
+            None => palette.switch_off,
+        };
         ui.painter().circle_filled(dot_center, 3.5, dot_color);
 
         let mode_text = if ws_enabled { "WS" } else { "UDP" };

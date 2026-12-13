@@ -24,10 +24,10 @@ mod unix_impl {
         pub(crate) async fn wait_change(&self) -> Result<()> {
             loop {
                 let mut guard = self.fd.readable().await.context("host address watcher wait failed")?;
-                match drain_socket(self.fd.as_raw_fd()) {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => guard.clear_ready(),
-                    Err(err) => return Err(err.into()),
+                let received = drain_socket(self.fd.as_raw_fd())?;
+                guard.clear_ready();
+                if received {
+                    return Ok(());
                 }
             }
         }
@@ -46,7 +46,7 @@ mod unix_impl {
         // SAFETY: `sockaddr_nl` is a plain C struct zero-initialized before setting fields
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        addr.nl_groups = libc::RTMGRP_IPV4_IFADDR as u32;
+        addr.nl_groups = (libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_LINK) as u32;
 
         // SAFETY: binding `owned` to a properly initialized `sockaddr_nl`
         let rc =
@@ -100,6 +100,10 @@ mod unix_impl {
             }
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
+            }
+            if err.raw_os_error() == Some(libc::ENOBUFS) {
+                log::warn!("host network watcher socket buffer overflow (ENOBUFS), refreshing snapshot");
+                return Ok(true);
             }
             return Err(err);
         }

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use wisp_helper_ctl::{Client, Daemon, DaemonStatus, SessionSpec};
+use wisp_helper_ctl::{Client, ConnectionState, Daemon, DaemonStatus, SessionSpec};
 
 use crate::config::{AppSettings, ImportConflictPolicy, ImportOutcome, TunnelProfile, WstunnelDraft};
 use crate::storage::ProfileStore;
@@ -70,8 +70,8 @@ impl ProfileCatalogController for FileProfileCatalogController {
         self.store.lock().map_or_else(|_| BTreeMap::new(), |s| s.all().clone())
     }
 
-    fn running_profiles(&self) -> BTreeSet<String> {
-        self.client.list_active_sessions().into_iter().map(|s| s.profile_name).collect()
+    fn active_profile_states(&self) -> BTreeMap<String, ConnectionState> {
+        self.client.list_active_sessions().into_iter().map(|s| (s.profile_name, s.connection_state)).collect()
     }
 
     fn profile_path(&self, name: &str) -> Option<PathBuf> {
@@ -82,7 +82,7 @@ impl ProfileCatalogController for FileProfileCatalogController {
         if policy == ImportConflictPolicy::Overwrite {
             let guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;
             let stem = path.file_stem().and_then(|s| s.to_str()).map(|s| s.strip_suffix(".conf").unwrap_or(s)).unwrap_or("imported");
-            if guard.find(stem).is_some() && self.running_profiles().contains(stem) {
+            if guard.find(stem).is_some() && self.active_profile_states().contains_key(stem) {
                 return Err(anyhow!("cannot overwrite running tunnel '{stem}'; disconnect it first"));
             }
         }
@@ -91,7 +91,7 @@ impl ProfileCatalogController for FileProfileCatalogController {
     }
 
     fn delete_profile(&mut self, name: &str) -> Result<()> {
-        if self.running_profiles().contains(name) {
+        if self.active_profile_states().contains_key(name) {
             return Err(anyhow!("cannot delete running tunnel '{name}'; disconnect it first"));
         }
         let mut guard = self.store.lock().map_err(|_| anyhow!("profile store lock poisoned"))?;

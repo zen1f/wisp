@@ -40,6 +40,7 @@ pub struct Messages {
     pub status_starting: &'static str,
     pub status_error_prefix: &'static str,
     pub status_handshaking_prefix: &'static str,
+    pub status_reconnecting_prefix: &'static str,
     pub status_connected_prefix: &'static str,
     pub handshake_prefix: &'static str,
     pub handshake_suffix: &'static str,
@@ -62,6 +63,7 @@ pub struct Messages {
     pub profile_running_badge: &'static str,
     pub profile_idle_badge: &'static str,
     pub profile_connecting_badge: &'static str,
+    pub profile_reconnecting_badge: &'static str,
     pub profile_disconnecting_badge: &'static str,
     pub label_tunnel_address: &'static str,
     pub label_direct_endpoint: &'static str,
@@ -106,6 +108,10 @@ pub struct Messages {
 
     pub alert_action_failed: &'static str,
     pub notify_connect_failed_title: &'static str,
+    pub notify_connected_title: &'static str,
+    pub notify_reconnecting_title: &'static str,
+    pub notify_reconnected_title: &'static str,
+    pub notify_session_failed_title: &'static str,
     pub notify_network_disconnected_title: &'static str,
     pub notify_daemon_installed_title: &'static str,
     pub notify_daemon_installed_prefix: &'static str,
@@ -141,6 +147,7 @@ static ZH_CN: Messages = Messages {
     status_starting: "状态: 正在启动隧道...",
     status_error_prefix: "状态: 异常",
     status_handshaking_prefix: "状态: 正在握手",
+    status_reconnecting_prefix: "状态: 重连中",
     status_connected_prefix: "状态: 已连接",
     handshake_prefix: "握手 ",
     handshake_suffix: "s 前",
@@ -163,6 +170,7 @@ static ZH_CN: Messages = Messages {
     profile_running_badge: "运行中",
     profile_idle_badge: "未连接",
     profile_connecting_badge: "连接中...",
+    profile_reconnecting_badge: "重连中...",
     profile_disconnecting_badge: "断开中...",
     label_tunnel_address: "隧道地址",
     label_direct_endpoint: "直连端点",
@@ -207,6 +215,10 @@ static ZH_CN: Messages = Messages {
 
     alert_action_failed: "操作失败",
     notify_connect_failed_title: "连接失败",
+    notify_connected_title: "隧道已连接",
+    notify_reconnecting_title: "连接已中断",
+    notify_reconnected_title: "隧道已重连",
+    notify_session_failed_title: "隧道异常断开",
     notify_network_disconnected_title: "隧道已自动断开",
     notify_daemon_installed_title: "后台服务已就绪",
     notify_daemon_installed_prefix: "已安装并启动系统服务",
@@ -242,6 +254,7 @@ static EN: Messages = Messages {
     status_starting: "Status: Starting...",
     status_error_prefix: "Status: Error",
     status_handshaking_prefix: "Status: Handshaking",
+    status_reconnecting_prefix: "Status: Reconnecting",
     status_connected_prefix: "Status: Connected",
     handshake_prefix: "Handshake ",
     handshake_suffix: "s ago",
@@ -264,6 +277,7 @@ static EN: Messages = Messages {
     profile_running_badge: "Running",
     profile_idle_badge: "Idle",
     profile_connecting_badge: "Connecting...",
+    profile_reconnecting_badge: "Reconnecting...",
     profile_disconnecting_badge: "Disconnecting...",
     label_tunnel_address: "Address",
     label_direct_endpoint: "Endpoint",
@@ -308,6 +322,10 @@ static EN: Messages = Messages {
 
     alert_action_failed: "Operation Failed",
     notify_connect_failed_title: "Connection Failed",
+    notify_connected_title: "Tunnel Connected",
+    notify_reconnecting_title: "Connection Interrupted",
+    notify_reconnected_title: "Tunnel Reconnected",
+    notify_session_failed_title: "Tunnel Disconnected",
     notify_network_disconnected_title: "Tunnel Auto-Disconnected",
     notify_daemon_installed_title: "Helper Service Ready",
     notify_daemon_installed_prefix: "Installed and started system service",
@@ -394,6 +412,25 @@ impl Messages {
         format!("{} ({count}) · {total_speed}", self.status_connected_prefix)
     }
 
+    /// Formats the summary line when active tunnels are establishing their initial handshake
+    pub fn format_multi_connecting(&self, count: usize) -> String {
+        format!("{} ({count})...", self.status_handshaking_prefix)
+    }
+
+    /// Formats the summary line when active tunnels are reconnecting
+    pub fn format_multi_reconnecting(&self, count: usize) -> String {
+        format!("{} ({count})...", self.status_reconnecting_prefix)
+    }
+
+    /// Formats the summary line when some tunnels are connected while others are connecting or reconnecting
+    pub fn format_multi_connected_and_reconnecting(&self, connected: usize, pending: usize, total_speed: &str) -> String {
+        if self.btn_delete == "删除" {
+            format!("{} ({connected}) · 重连中 ({pending}) · {total_speed}", self.status_connected_prefix)
+        } else {
+            format!("{} ({connected}) · Reconnecting ({pending}) · {total_speed}", self.status_connected_prefix)
+        }
+    }
+
     /// Formats the tunnels submenu title showing connected/total count
     pub fn format_tunnels_title(&self, connected: usize, total: usize) -> String {
         format!("{} ({connected}/{total})", self.menu_tunnels)
@@ -404,12 +441,60 @@ impl Messages {
         format!("{} ({err})", self.status_error_prefix)
     }
 
+    /// Formats the notification body when a tunnel finishes its initial handshake
+    pub fn format_tunnel_connected(&self, profile: &str) -> String {
+        if self.btn_delete == "删除" {
+            format!("「{profile}」已建立连接")
+        } else {
+            format!("Connected to \"{profile}\"")
+        }
+    }
+
+    /// Formats the notification body when an active tunnel loses connectivity and begins reconnecting
+    pub fn format_tunnel_reconnecting(&self, profile: &str, reason: &str) -> String {
+        let localized = self.localize_reconnect_reason(reason);
+        if self.btn_delete == "删除" {
+            format!("「{profile}」正在重新连接（{localized}）")
+        } else {
+            format!("Reconnecting \"{profile}\" ({localized})")
+        }
+    }
+
+    /// Formats the notification body when a reconnecting tunnel finishes a new handshake
+    pub fn format_tunnel_reconnected(&self, profile: &str) -> String {
+        if self.btn_delete == "删除" {
+            format!("「{profile}」已恢复连接")
+        } else {
+            format!("Reconnected to \"{profile}\"")
+        }
+    }
+
     /// Formats the notification body when a tunnel auto-disconnects after a host network change
     pub fn format_network_disconnected(&self, profile: &str, reason: &str) -> String {
         if self.btn_delete == "删除" {
             format!("已进入目标内网，已自动断开「{profile}」（{reason}）")
         } else {
             format!("Entered target network, auto-disconnected \"{profile}\" ({reason})")
+        }
+    }
+
+    /// Formats the notification body when a tunnel terminates due to a fatal session error
+    pub fn format_tunnel_failed(&self, profile: &str, reason: &str) -> String {
+        if self.btn_delete == "删除" {
+            format!("「{profile}」异常断开（{reason}）")
+        } else {
+            format!("\"{profile}\" disconnected unexpectedly ({reason})")
+        }
+    }
+
+    fn localize_reconnect_reason<'a>(&self, reason: &'a str) -> &'a str {
+        if self.btn_delete != "删除" {
+            return reason;
+        }
+        match reason {
+            "host network changed" => "主机网络已切换",
+            "WireGuard handshake expired" => "WireGuard 握手超时",
+            _ => reason,
         }
     }
 

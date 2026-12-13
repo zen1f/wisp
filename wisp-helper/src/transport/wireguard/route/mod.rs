@@ -6,6 +6,7 @@ mod watcher;
 #[cfg(target_os = "windows")]
 mod windows;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -18,7 +19,7 @@ use super::tun::TunInterface;
 pub(super) use self::linux::LinuxRouteTable as PlatformRouteTable;
 #[cfg(target_os = "macos")]
 pub(super) use self::macos::MacosRouteTable as PlatformRouteTable;
-pub(super) use self::watcher::HostAddrWatcher;
+pub(crate) use self::watcher::HostAddrWatcher;
 #[cfg(target_os = "windows")]
 pub(super) use self::windows::WindowsRouteTable as PlatformRouteTable;
 
@@ -32,17 +33,18 @@ const FULL_TUNNEL_UPPER: Ipv4Cidr = Ipv4Cidr {
 };
 
 /// Canonical IPv4 CIDR prefix with host bits masked to zero
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Ipv4Cidr {
     network: Ipv4Addr,
     prefix_len: u8,
 }
 
-/// IPv4 address bound to a local host network interface
+/// IPv4 address and subnet bound to a local host network interface
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct HostInterfaceAddr {
+pub(crate) struct HostInterfaceAddr {
     ip: Ipv4Addr,
     name: String,
+    subnet: Ipv4Cidr,
 }
 
 /// Platform-independent routing plan derived from tunnel `allowed_ips` and outer server address
@@ -67,6 +69,7 @@ pub(super) trait RouteTable: Send {
     type Entry: Send;
 
     fn default_gateway(&self) -> Option<Self::Gateway>;
+    fn gateway_key(gateway: &Self::Gateway) -> String;
     fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError>;
     fn add_tunnel_route(&self, cidr: Ipv4Cidr, iface: &TunInterface) -> Result<Self::Entry, RouteError>;
     fn remove_route(&self, entry: &Self::Entry) -> Result<()>;
@@ -137,25 +140,25 @@ impl<R: RouteTable> Drop for TunnelRoutes<R> {
 }
 
 impl RoutePlan {
-    /// Rejects non-default `allowed_ips` prefixes that overlap any non-loopback local host IPv4 interface address
-    pub(crate) fn check_allowed_ips_against_host(allowed_ips: &[String]) -> Result<()> {
-        let host_addrs = list_host_ipv4_addrs()?;
-        Self::reject_host_ip_conflicts(allowed_ips, &host_addrs)
-    }
-
-    /// Captures a sorted snapshot of local non-loopback IPv4 interface addresses, excluding `exclude_ip` (typically the active TUN address)
-    pub(super) fn snapshot_host_ipv4_addrs(exclude_ip: Option<Ipv4Addr>) -> Result<Vec<HostInterfaceAddr>> {
+    /// Captures a sorted snapshot of local non-loopback IPv4 interface addresses, excluding interfaces in `exclude_ifaces`
+    pub(crate) fn snapshot_host_ipv4_addrs(exclude_ifaces: &BTreeSet<String>) -> Result<Vec<HostInterfaceAddr>> {
         let mut addrs = list_host_ipv4_addrs()?;
-        if let Some(excluded) = exclude_ip {
-            addrs.retain(|addr| addr.ip != excluded);
+        if !exclude_ifaces.is_empty() {
+            addrs.retain(|addr| !exclude_ifaces.contains(&addr.name));
         }
         addrs.sort();
         addrs.dedup();
         Ok(addrs)
     }
 
-    /// Rejects non-default `allowed_ips` prefixes that overlap any address in `host_addrs`
-    pub(super) fn check_allowed_ips_against_addrs(allowed_ips: &[String], host_addrs: &[HostInterfaceAddr]) -> Result<()> {
+    /// Returns a stable identifier for the current host IPv4 default gateway, if any
+    pub(crate) fn default_gateway_key() -> Option<String> {
+        let table = PlatformRouteTable::new();
+        table.default_gateway().map(|gw| PlatformRouteTable::gateway_key(&gw))
+    }
+
+    /// Rejects non-default `allowed_ips` prefixes that overlap any interface subnet in `host_addrs`
+    pub(crate) fn check_allowed_ips_against_addrs(allowed_ips: &[String], host_addrs: &[HostInterfaceAddr]) -> Result<()> {
         Self::reject_host_ip_conflicts(allowed_ips, host_addrs)
     }
 
@@ -226,8 +229,8 @@ impl RoutePlan {
                 continue;
             }
 
-            if let Some(conflict) = host_addrs.iter().find(|addr| cidr.contains(addr.ip)) {
-                return Err(anyhow!("AllowedIPs {cidr} overlaps local interface {} ({})", conflict.name, conflict.ip));
+            if let Some(conflict) = host_addrs.iter().find(|addr| addr.overlaps(cidr)) {
+                return Err(anyhow!("AllowedIPs {cidr} overlaps local interface {} ({}, {})", conflict.name, conflict.ip, conflict.subnet));
             }
         }
         Ok(())
@@ -245,12 +248,29 @@ impl fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
+impl HostInterfaceAddr {
+    pub(super) fn overlaps(&self, cidr: Ipv4Cidr) -> bool {
+        self.subnet.overlaps(&cidr)
+    }
+}
+
 impl Ipv4Cidr {
     pub(super) fn new(ip: Ipv4Addr, prefix_len: u8) -> Result<Self> {
         anyhow::ensure!(prefix_len <= 32, "IPv4 CIDR prefix out of range (0..=32): {ip}/{prefix_len}");
         let mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
         let network = Ipv4Addr::from(u32::from(ip) & mask);
         Ok(Self { network, prefix_len })
+    }
+
+    pub(super) fn from_netmask(ip: Ipv4Addr, netmask: Ipv4Addr) -> Self {
+        let bits = u32::from(netmask);
+        let prefix_len = bits.leading_ones() as u8;
+        let expected_mask = if prefix_len == 0 { 0 } else { !0u32 << (32 - prefix_len) };
+        if prefix_len == 0 || bits != expected_mask {
+            return Self { network: ip, prefix_len: 32 };
+        }
+        let network = Ipv4Addr::from(u32::from(ip) & bits);
+        Self { network, prefix_len }
     }
 
     #[cfg(target_os = "windows")]
@@ -325,13 +345,21 @@ fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
             let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
             let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
             if !ip.is_loopback() && !ip.is_unspecified() {
+                let subnet = if !ifa.ifa_netmask.is_null() && i32::from(unsafe { (*ifa.ifa_netmask).sa_family }) == libc::AF_INET {
+                    // SAFETY: `sa_family == AF_INET` guarantees `ifa_netmask` points to a `sockaddr_in`
+                    let mask_sin = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
+                    let mask = Ipv4Addr::from(mask_sin.sin_addr.s_addr.to_ne_bytes());
+                    Ipv4Cidr::from_netmask(ip, mask)
+                } else {
+                    Ipv4Cidr { network: ip, prefix_len: 32 }
+                };
                 let name = if ifa.ifa_name.is_null() {
                     String::from("unknown")
                 } else {
                     // SAFETY: `ifa_name` is a NUL-terminated C string owned by `getifaddrs`
                     unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned()
                 };
-                addrs.push(HostInterfaceAddr { ip, name });
+                addrs.push(HostInterfaceAddr { ip, name, subnet });
             }
         }
         cur = ifa.ifa_next;
@@ -376,8 +404,11 @@ fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
         let row = unsafe { &*rows_ptr.add(idx) };
         let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
         if !ip.is_loopback() && !ip.is_unspecified() {
+            let mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+            let subnet = Ipv4Cidr::from_netmask(ip, mask);
             addrs.push(HostInterfaceAddr {
                 ip,
+                subnet,
                 name: format!("if{}", row.dwIndex),
             });
         }
@@ -418,6 +449,10 @@ mod tests {
 
         fn default_gateway(&self) -> Option<Self::Gateway> {
             self.gateway
+        }
+
+        fn gateway_key(gateway: &Self::Gateway) -> String {
+            gateway.to_string()
         }
 
         fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError> {
@@ -565,6 +600,7 @@ mod tests {
         let host_addrs = vec![HostInterfaceAddr {
             ip: Ipv4Addr::new(10, 100, 0, 52),
             name: String::from("eth0"),
+            subnet: Ipv4Cidr::from_netmask(Ipv4Addr::new(10, 100, 0, 52), Ipv4Addr::new(255, 255, 255, 0)),
         }];
 
         // Default route 0.0.0.0/0 is exempted
@@ -580,6 +616,20 @@ mod tests {
         assert!(msg.contains("eth0"), "unexpected error: {msg}");
         assert!(msg.contains("10.100.0.52"), "unexpected error: {msg}");
 
+        // Narrower AllowedIPs inside the wider host subnet must also be rejected
+        assert!(RoutePlan::reject_host_ip_conflicts(&["10.100.0.10/32".into()], &host_addrs).is_err());
         assert!(RoutePlan::reject_host_ip_conflicts(&["10.100.0.52/32".into()], &host_addrs).is_err());
+    }
+
+    #[test]
+    fn test_ipv4_cidr_from_netmask() {
+        let subnet = Ipv4Cidr::from_netmask(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(subnet.to_string(), "192.168.1.0/24");
+
+        let invalid_mask = Ipv4Cidr::from_netmask(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(0, 0, 0, 0));
+        assert_eq!(invalid_mask.to_string(), "192.168.1.42/32");
+
+        let non_contiguous = Ipv4Cidr::from_netmask(Ipv4Addr::new(192, 168, 1, 42), Ipv4Addr::new(255, 0, 255, 0));
+        assert_eq!(non_contiguous.to_string(), "192.168.1.42/32");
     }
 }

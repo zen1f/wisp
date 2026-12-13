@@ -43,12 +43,42 @@ pub enum ComponentStatus {
     Starting,
     /// Component is active
     Running,
+    /// Component is reconnecting after a transport or network interruption
+    Reconnecting,
     /// Component is disabled in the current mode
     Disabled,
     /// Component exited with a fatal error message
     Failed(String),
     /// Component stopped cleanly
     Stopped,
+}
+
+/// End-to-end connection state of an active tunnel session
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionState {
+    /// Establishing transport and awaiting the initial WireGuard handshake
+    Connecting,
+    /// Handshake completed and tunnel traffic is active
+    #[default]
+    Connected,
+    /// Transport interrupted and actively reconnecting
+    Reconnecting,
+}
+
+/// Classification of a tunnel session lifecycle notice emitted by the helper daemon
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionNoticeKind {
+    /// Initial WireGuard handshake completed
+    Connected,
+    /// Active tunnel interrupted and reconnecting
+    Reconnecting,
+    /// Reconnected tunnel completed a new handshake
+    Reconnected,
+    /// Auto-stopped because a host network overlapped tunnel `allowed_ips`
+    #[default]
+    NetworkConflict,
+    /// Stopped unexpectedly due to a fatal session error
+    SessionFailed,
 }
 
 /// Real-time tunnel transfer rates in bytes per second
@@ -71,6 +101,9 @@ pub struct SessionStatus {
     pub endpoint_display: String,
     /// Whether WebSocket tunneling is enabled for this session
     pub wstunnel_enabled: bool,
+    /// End-to-end tunnel connection state
+    #[serde(default)]
+    pub connection_state: ConnectionState,
 
     /// Current upload and download transfer rates
     #[serde(default)]
@@ -86,13 +119,17 @@ pub struct SessionStatus {
     pub components: BTreeMap<TunnelComponent, ComponentStatus>,
 }
 
-/// One-shot notice emitted when a tunnel session disconnects automatically due to host network changes
+/// One-shot notice emitted when a tunnel session changes connection state or stops automatically
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionNotice {
-    /// Name of the profile that was auto-disconnected
-    pub profile_name: String,
-    /// Diagnostic reason explaining why the session stopped
+    /// Notice category used for localized notification titles and templates
+    #[serde(default)]
+    pub kind: SessionNoticeKind,
+    /// Optional diagnostic detail such as a conflicting subnet or transport error
+    #[serde(default)]
     pub reason: String,
+    /// Name of the profile associated with this notice
+    pub profile_name: String,
 }
 
 /// Runtime WireGuard interface and peer specification

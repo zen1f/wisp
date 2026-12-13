@@ -97,9 +97,9 @@ impl SettingsWindow {
 
                 let loaded_settings = settings.load_settings();
                 let msg = Locale::resolve(loaded_settings.language).messages();
-                let running = profiles.running_profiles();
+                let active_states = profiles.active_profile_states();
                 let daemon_status = profiles.daemon_status();
-                let wireguard = WireGuardTab::new(profiles.list_profiles(), running, daemon_status);
+                let wireguard = WireGuardTab::new(profiles.list_profiles(), active_states, daemon_status);
                 let general = GeneralTab::new(loaded_settings.language, loaded_settings.show_speed_in_bar);
 
                 Ok(Box::new(Self {

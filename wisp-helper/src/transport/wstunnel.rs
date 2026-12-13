@@ -69,14 +69,17 @@ impl Client {
             dns_resolver_prefer_ipv4: true,
         };
 
-        tokio::select! {
+        let executor = ext_executor::JoinSetTokioExecutor::default();
+        let result = tokio::select! {
             _ = cancel.cancelled() => {
                 log::info!("wstunnel client cancelled, closing websocket tunnel");
                 Ok(())
             }
-            r = ext_wstunnel::run_client(req, ext_executor::DefaultTokioExecutor::default()) => {
+            r = ext_wstunnel::run_client(req, executor.clone()) => {
                 r.map_err(|e| anyhow!("wstunnel client exited with error: {e:#}"))
             }
-        }
+        };
+        executor.abort_all();
+        result
     }
 }

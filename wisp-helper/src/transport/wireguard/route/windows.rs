@@ -47,6 +47,14 @@ impl RouteTable for WindowsRouteTable {
         })
     }
 
+    fn gateway_key(gateway: &Self::Gateway) -> String {
+        // SAFETY: `Value` is the plain 64-bit integer view of `NET_LUID_LH`
+        let luid = unsafe { gateway.luid.Value };
+        // SAFETY: `GetBestRoute2` for `AF_INET` populates the `Ipv4` branch of `SOCKADDR_INET`
+        let next_hop = Ipv4Addr::from(unsafe { gateway.next_hop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+        format!("{luid}:{next_hop}")
+    }
+
     fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError> {
         let cidr = Ipv4Cidr::new(host, 32).map_err(RouteError::System)?;
         let row = build_forward_row(gateway.luid, cidr, gateway.next_hop, 0);

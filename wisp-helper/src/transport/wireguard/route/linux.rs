@@ -35,6 +35,13 @@ impl RouteTable for LinuxRouteTable {
         parse_default_gateway(&stdout)
     }
 
+    fn gateway_key(gateway: &Self::Gateway) -> String {
+        match gateway.via {
+            Some(via) => format!("{}:{via}", gateway.dev),
+            None => gateway.dev.clone(),
+        }
+    }
+
     fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError> {
         let target = format!("{host}/32");
         let mut args = vec![String::from("-4"), String::from("route"), String::from("add"), target];

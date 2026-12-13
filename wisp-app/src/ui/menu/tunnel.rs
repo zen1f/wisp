@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, Submenu};
-use wisp_helper_ctl::{ComponentStatus, DaemonStatus, SessionNotice, SessionStatus, TrafficSpeed};
+use wisp_helper_ctl::{ComponentStatus, ConnectionState, DaemonStatus, SessionNotice, SessionNoticeKind, SessionStatus, TrafficSpeed};
 
 use crate::config::{AppSettings, TunnelProfile};
 use crate::ui::i18n::Messages;
@@ -76,7 +76,7 @@ impl TunnelMenu {
 
     /// Mounts the top read-only summary status line
     pub fn mount_status(&mut self, menu: &Menu, msg: &Messages, daemon_status: DaemonStatus) -> Result<()> {
-        let status_text = summary_status_text(msg, daemon_status, 0, None, TrafficSpeed::default());
+        let status_text = summary_status_text(msg, daemon_status, &[], None, TrafficSpeed::default());
         let status = MenuItem::new(&status_text, false, None);
         menu.append(&status).context("failed to append tunnel status item")?;
 
@@ -109,8 +109,9 @@ impl TunnelMenu {
     /// Synchronizes summary status, per-tunnel submenu rows, and returns bar-title state
     pub fn sync(&mut self, msg: &Messages, daemon_status: DaemonStatus) -> TunnelViewState {
         for notice in self.controller.drain_session_notices() {
-            let body = msg.format_network_disconnected(&notice.profile_name, &notice.reason);
-            self.notifier.notify(msg.notify_network_disconnected_title, &body);
+            ::log::info!("received session notice, profile={}, kind={:?}, reason={}", notice.profile_name, notice.kind, notice.reason);
+            let (title, body) = format_session_notice(msg, &notice);
+            self.notifier.notify(title, &body);
         }
 
         let profiles = self.controller.profiles();
@@ -123,6 +124,7 @@ impl TunnelMenu {
 
         let total_speed = aggregate_speed(sessions.iter().map(|s| s.speed));
         let active_count = sessions.len();
+        let connected_count = sessions.iter().filter(|s| s.connection_state == ConnectionState::Connected).count();
         let daemon_ready = daemon_status == DaemonStatus::Ready;
 
         self.sync_submenu(msg, &profiles, &active_sessions, &launching, daemon_ready);
@@ -135,10 +137,10 @@ impl TunnelMenu {
             })
         });
 
-        let status_text = summary_status_text(msg, daemon_status, active_count, failed_reason, total_speed);
+        let status_text = summary_status_text(msg, daemon_status, &sessions, failed_reason, total_speed);
         self.set_status(status_text);
 
-        let bar_speed = (active_count > 0 && settings.show_speed_in_bar).then(|| format_bar_speed(total_speed));
+        let bar_speed = (connected_count > 0 && settings.show_speed_in_bar).then(|| format_bar_speed(total_speed));
 
         TunnelViewState { active_count, bar_speed }
     }
@@ -228,7 +230,7 @@ impl TunnelMenu {
                     };
                     let session = active_sessions.get(name.as_str()).copied();
                     let is_launching = launching.contains(name);
-                    let label = format_tunnel_row_label(name, cfg, session);
+                    let label = format_tunnel_row_label(msg, name, cfg, session);
                     let enabled = session.is_some() || (daemon_ready && !is_launching);
                     let item = CheckMenuItem::new(&label, enabled, session.is_some(), None);
                     let _ = sub.submenu.append(&item);
@@ -246,7 +248,7 @@ impl TunnelMenu {
             };
             let session = active_sessions.get(name.as_str()).copied();
             let is_launching = launching.contains(name);
-            let label = format_tunnel_row_label(name, cfg, session);
+            let label = format_tunnel_row_label(msg, name, cfg, session);
 
             if self.last_row_labels.get(name).map(String::as_str) != Some(label.as_str()) {
                 item.set_text(&label);
@@ -281,7 +283,23 @@ impl TunnelMenu {
     }
 }
 
-fn summary_status_text(msg: &Messages, daemon_status: DaemonStatus, active_count: usize, failed_reason: Option<&str>, total_speed: TrafficSpeed) -> String {
+fn format_session_notice(msg: &Messages, notice: &SessionNotice) -> (&'static str, String) {
+    match notice.kind {
+        SessionNoticeKind::Connected => (msg.notify_connected_title, msg.format_tunnel_connected(&notice.profile_name)),
+        SessionNoticeKind::Reconnecting => (msg.notify_reconnecting_title, msg.format_tunnel_reconnecting(&notice.profile_name, &notice.reason)),
+        SessionNoticeKind::Reconnected => (msg.notify_reconnected_title, msg.format_tunnel_reconnected(&notice.profile_name)),
+        SessionNoticeKind::NetworkConflict => (msg.notify_network_disconnected_title, msg.format_network_disconnected(&notice.profile_name, &notice.reason)),
+        SessionNoticeKind::SessionFailed => (msg.notify_session_failed_title, msg.format_tunnel_failed(&notice.profile_name, &notice.reason)),
+    }
+}
+
+fn summary_status_text(
+    msg: &Messages,
+    daemon_status: DaemonStatus,
+    sessions: &[SessionStatus],
+    failed_reason: Option<&str>,
+    total_speed: TrafficSpeed,
+) -> String {
     match daemon_status {
         DaemonStatus::NotInstalled => return msg.status_daemon_not_installed.to_string(),
         DaemonStatus::Outdated => return msg.status_daemon_outdated.to_string(),
@@ -292,8 +310,27 @@ fn summary_status_text(msg: &Messages, daemon_status: DaemonStatus, active_count
         return msg.format_error(err);
     }
 
+    if sessions.is_empty() {
+        return msg.status_disconnected.to_string();
+    }
+
+    let connected = sessions.iter().filter(|s| s.connection_state == ConnectionState::Connected).count();
+    let reconnecting = sessions.iter().filter(|s| s.connection_state == ConnectionState::Reconnecting).count();
+    let connecting = sessions.len().saturating_sub(connected + reconnecting);
+
+    if connected == 0 && reconnecting > 0 {
+        return msg.format_multi_reconnecting(reconnecting + connecting);
+    }
+    if connected == 0 {
+        return msg.format_multi_connecting(connecting);
+    }
+
     let speed_summary = format!("↑{} ↓{}", format_compact_rate(total_speed.tx_bps), format_compact_rate(total_speed.rx_bps));
-    msg.format_multi_connected(active_count, &speed_summary)
+    if reconnecting + connecting > 0 {
+        return msg.format_multi_connected_and_reconnecting(connected, reconnecting + connecting, &speed_summary);
+    }
+
+    msg.format_multi_connected(connected, &speed_summary)
 }
 
 fn aggregate_speed(speeds: impl IntoIterator<Item = TrafficSpeed>) -> TrafficSpeed {
@@ -303,16 +340,22 @@ fn aggregate_speed(speeds: impl IntoIterator<Item = TrafficSpeed>) -> TrafficSpe
     })
 }
 
-fn format_tunnel_row_label(name: &str, profile: &TunnelProfile, session: Option<&SessionStatus>) -> String {
+fn format_tunnel_row_label(msg: &Messages, name: &str, profile: &TunnelProfile, session: Option<&SessionStatus>) -> String {
     let ws = session.map_or(profile.wstunnel.enabled, |s| s.wstunnel_enabled);
     let mode = if ws { "WS" } else { "UDP" };
     let ip = session.map_or(profile.wireguard.address.as_str(), |s| s.tunnel_ip.as_str());
 
-    if let Some(active) = session {
-        return format!("{name}  ·  {mode} · {ip} · ↑{} ↓{}", format_compact_rate(active.speed.tx_bps), format_compact_rate(active.speed.rx_bps),);
-    }
+    let Some(active) = session else {
+        return format!("{name}  ·  {mode} · {ip}");
+    };
 
-    format!("{name}  ·  {mode} · {ip}")
+    match active.connection_state {
+        ConnectionState::Connected => {
+            format!("{name}  ·  {mode} · {ip} · ↑{} ↓{}", format_compact_rate(active.speed.tx_bps), format_compact_rate(active.speed.rx_bps))
+        }
+        ConnectionState::Connecting => format!("{name}  ·  {mode} · {ip} · {}", msg.profile_connecting_badge),
+        ConnectionState::Reconnecting => format!("{name}  ·  {mode} · {ip} · {}", msg.profile_reconnecting_badge),
+    }
 }
 
 fn format_bar_speed(speed: TrafficSpeed) -> String {
@@ -353,5 +396,33 @@ mod tests {
 
         let speeds = [TrafficSpeed { tx_bps: 100, rx_bps: 200 }, TrafficSpeed { tx_bps: 50, rx_bps: 300 }];
         assert_eq!(aggregate_speed(speeds), TrafficSpeed { tx_bps: 150, rx_bps: 500 });
+    }
+
+    #[test]
+    fn test_summary_status_text_reflects_connection_states() {
+        let msg = crate::ui::i18n::Locale::En.messages();
+        let make_session = |name: &str, state: ConnectionState| SessionStatus {
+            tunnel_ip: String::from("10.0.0.2"),
+            profile_name: name.to_owned(),
+            endpoint_display: String::from("WS (wss://example.com)"),
+            wstunnel_enabled: true,
+            connection_state: state,
+            speed: TrafficSpeed::default(),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            last_handshake_secs: None,
+            components: BTreeMap::new(),
+        };
+
+        assert_eq!(summary_status_text(msg, DaemonStatus::Ready, &[], None, TrafficSpeed::default()), msg.status_disconnected);
+
+        let connecting = [make_session("a", ConnectionState::Connecting)];
+        assert_eq!(summary_status_text(msg, DaemonStatus::Ready, &connecting, None, TrafficSpeed::default()), "Status: Handshaking (1)...");
+
+        let reconnecting = [make_session("a", ConnectionState::Reconnecting)];
+        assert_eq!(summary_status_text(msg, DaemonStatus::Ready, &reconnecting, None, TrafficSpeed::default()), "Status: Reconnecting (1)...");
+
+        let mixed = [make_session("a", ConnectionState::Connected), make_session("b", ConnectionState::Reconnecting)];
+        assert_eq!(summary_status_text(msg, DaemonStatus::Ready, &mixed, None, TrafficSpeed::default()), "Status: Connected (1) · Reconnecting (1) · ↑0B ↓0B");
     }
 }

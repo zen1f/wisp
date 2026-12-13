@@ -29,6 +29,10 @@ impl RouteTable for MacosRouteTable {
         parse_default_gateway(&stdout)
     }
 
+    fn gateway_key(gateway: &Self::Gateway) -> String {
+        gateway.to_string()
+    }
+
     fn add_bypass(&self, host: Ipv4Addr, gateway: &Self::Gateway) -> Result<Self::Entry, RouteError> {
         let host_str = host.to_string();
         let gw_str = gateway.to_string();

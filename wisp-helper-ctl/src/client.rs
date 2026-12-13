@@ -97,7 +97,7 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
-    use crate::{ComponentStatus, TrafficSpeed, TunnelComponent, WireGuardSpec};
+    use crate::{ComponentStatus, ConnectionState, SessionNoticeKind, TrafficSpeed, TunnelComponent, WireGuardSpec};
 
     struct StubTransport {
         available: bool,
@@ -147,6 +147,7 @@ mod tests {
                     profile_name: String::from("test"),
                     endpoint_display: String::from("UDP (example.com:51820)"),
                     wstunnel_enabled: false,
+                    connection_state: ConnectionState::Connected,
                     speed: TrafficSpeed { tx_bps: 10, rx_bps: 20 },
                     tx_bytes: 100,
                     rx_bytes: 200,
@@ -154,8 +155,9 @@ mod tests {
                     components: BTreeMap::from([(TunnelComponent::WireGuard, ComponentStatus::Running)]),
                 }])),
                 ControlCmd::DrainNotices => Ok(ControlResponse::Notices(vec![SessionNotice {
-                    profile_name: String::from("test"),
+                    kind: SessionNoticeKind::NetworkConflict,
                     reason: String::from("subnet overlap"),
+                    profile_name: String::from("test"),
                 }])),
             }),
         });
