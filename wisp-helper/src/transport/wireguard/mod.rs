@@ -1,10 +1,9 @@
 mod route;
 mod tun;
 
-use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -20,7 +19,7 @@ use wisp_helper_ctl::WireGuardSpec;
 
 use self::route::TunnelRoutes;
 pub(crate) use self::route::{HostAddrWatcher, HostInterfaceAddr, RoutePlan};
-use self::tun::{TunConfig, TunDevice};
+pub(crate) use self::tun::{TunConfig, TunCoordinator, TunDevice, default_tun_name};
 
 const MAX_PKT: usize = 65535;
 
@@ -42,36 +41,31 @@ pub struct Metrics {
     last_handshake_secs: AtomicI64,
 }
 
-/// WireGuard data-plane engine bridging the OS TUN interface with an encrypted UDP socket
+/// WireGuard data-plane engine bridging an opened OS TUN interface with an encrypted UDP socket
 pub struct Engine {
+    tun: TunDevice,
     spec: WireGuardSpec,
     metrics: Arc<Metrics>,
-    active_tuns: Arc<RwLock<BTreeSet<String>>>,
     handshake_notify: Arc<Notify>,
 
     outer_server_ip: Option<IpAddr>,
     target_endpoint: SocketAddr,
 }
 
-struct TunRegistration {
-    name: String,
-    active_tuns: Arc<RwLock<BTreeSet<String>>>,
-}
-
 impl Engine {
-    /// Creates a WireGuard engine targeting `target_endpoint`
-    pub fn new(
+    /// Creates a WireGuard engine bound to `tun` and targeting `target_endpoint`
+    pub(crate) fn new(
+        tun: TunDevice,
         spec: WireGuardSpec,
         target_endpoint: SocketAddr,
         outer_server_ip: Option<IpAddr>,
         metrics: Arc<Metrics>,
-        active_tuns: Arc<RwLock<BTreeSet<String>>>,
         handshake_notify: Arc<Notify>,
     ) -> Self {
         Self {
+            tun,
             spec,
             metrics,
-            active_tuns,
             outer_server_ip,
             target_endpoint,
             handshake_notify,
@@ -79,16 +73,10 @@ impl Engine {
     }
 
     /// Runs the TUN and UDP packet loop along with protocol and speed timers until cancelled, expired, or a fatal I/O error occurs
-    pub async fn run(&self, cancel: CancellationToken) -> Result<EngineExit> {
+    pub async fn run(self, cancel: CancellationToken) -> Result<EngineExit> {
         let mut tunn = self.build_tunn()?;
-        let tun_cfg = TunConfig::try_from(&self.spec)?;
         let route_plan = RoutePlan::from_allowed_ips(&self.spec.allowed_ips, self.outer_server_ip)?;
-
-        // Declared before `tun_dev` so `tun_dev` drops and removes the OS interface before unregistering its name
-        let mut _tun_reg = None;
-        let tun_dev = TunDevice::open(&tun_cfg)?;
-        _tun_reg = Some(TunRegistration::register(Arc::clone(&self.active_tuns), tun_dev.interface().name().to_owned()));
-        let _routes = TunnelRoutes::install(tun_dev.interface(), &route_plan)?;
+        let _routes = TunnelRoutes::install(self.tun.interface(), &route_plan)?;
 
         let bind_addr = if self.target_endpoint.ip().is_loopback() {
             "127.0.0.1:0"
@@ -127,7 +115,7 @@ impl Engine {
                     log::info!("wireguard engine cancelled, releasing tun device and routes");
                     return Ok(EngineExit::Cancelled);
                 }
-                r = tun_dev.recv(&mut tun_buf) => {
+                r = self.tun.recv(&mut tun_buf) => {
                     let n = match r {
                         Ok(n) if n > 0 => n,
                         Ok(_) => continue,
@@ -159,7 +147,7 @@ impl Engine {
                     self.metrics.record_rx(n as u64);
                     match tunn.decapsulate(None, &udp_buf[..n], &mut dec_buf) {
                         TunnResult::WriteToTunnelV4(pkt, _) | TunnResult::WriteToTunnelV6(pkt, _) => {
-                            let _ = tun_dev.send(pkt).await;
+                            let _ = self.tun.send(pkt).await;
                         }
                         TunnResult::WriteToNetwork(pkt) => {
                             if udp.send(pkt).await.is_ok() {
@@ -278,6 +266,12 @@ impl Metrics {
         self.last_handshake_secs.store(val, Ordering::Relaxed);
     }
 
+    /// Clears live transfer rates and handshake age while preserving cumulative byte counters
+    pub fn reset_live(&self) {
+        self.record_speed(0, 0);
+        self.record_handshake(None);
+    }
+
     /// Returns cumulative transmitted bytes
     pub fn tx_bytes(&self) -> u64 {
         self.tx_bytes.load(Ordering::Relaxed)
@@ -302,23 +296,6 @@ impl Metrics {
     pub fn last_handshake_secs(&self) -> Option<u64> {
         let val = self.last_handshake_secs.load(Ordering::Relaxed);
         if val >= 0 { Some(val as u64) } else { None }
-    }
-}
-
-impl TunRegistration {
-    fn register(active_tuns: Arc<RwLock<BTreeSet<String>>>, name: String) -> Self {
-        if let Ok(mut guard) = active_tuns.write() {
-            guard.insert(name.clone());
-        }
-        Self { name, active_tuns }
-    }
-}
-
-impl Drop for TunRegistration {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.active_tuns.write() {
-            guard.remove(&self.name);
-        }
     }
 }
 

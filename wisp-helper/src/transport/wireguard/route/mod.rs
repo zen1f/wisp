@@ -6,7 +6,6 @@ mod watcher;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -44,6 +43,7 @@ pub(super) struct Ipv4Cidr {
 pub(crate) struct HostInterfaceAddr {
     ip: Ipv4Addr,
     name: String,
+    index: u32,
     subnet: Ipv4Cidr,
 }
 
@@ -140,12 +140,9 @@ impl<R: RouteTable> Drop for TunnelRoutes<R> {
 }
 
 impl RoutePlan {
-    /// Returns a sorted list of local non-loopback IPv4 interface addresses, excluding interfaces in `exclude_ifaces`
-    pub(crate) fn list_host_ipv4_addrs(exclude_ifaces: &BTreeSet<String>) -> Result<Vec<HostInterfaceAddr>> {
+    /// Returns a sorted list of local non-loopback IPv4 interface addresses
+    pub(crate) fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
         let mut addrs = query_host_ipv4_addrs()?;
-        if !exclude_ifaces.is_empty() {
-            addrs.retain(|addr| !exclude_ifaces.contains(&addr.name));
-        }
         addrs.sort();
         addrs.dedup();
         Ok(addrs)
@@ -249,6 +246,11 @@ impl fmt::Display for RouteError {
 impl std::error::Error for RouteError {}
 
 impl HostInterfaceAddr {
+    /// Returns the OS network interface index
+    pub(crate) fn index(&self) -> u32 {
+        self.index
+    }
+
     pub(super) fn overlaps(&self, cidr: Ipv4Cidr) -> bool {
         self.subnet.overlaps(&cidr)
     }
@@ -353,13 +355,15 @@ fn query_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
                 } else {
                     Ipv4Cidr { network: ip, prefix_len: 32 }
                 };
-                let name = if ifa.ifa_name.is_null() {
-                    String::from("unknown")
+                let (name, index) = if ifa.ifa_name.is_null() {
+                    (String::from("unknown"), 0)
                 } else {
                     // SAFETY: `ifa_name` is a NUL-terminated C string owned by `getifaddrs`
-                    unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned()
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+                    let index = unsafe { libc::if_nametoindex(ifa.ifa_name) };
+                    (name, index)
                 };
-                addrs.push(HostInterfaceAddr { ip, name, subnet });
+                addrs.push(HostInterfaceAddr { ip, name, index, subnet });
             }
         }
         cur = ifa.ifa_next;
@@ -409,6 +413,7 @@ fn query_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
             addrs.push(HostInterfaceAddr {
                 ip,
                 subnet,
+                index: row.dwIndex,
                 name: format!("if{}", row.dwIndex),
             });
         }
@@ -600,6 +605,7 @@ mod tests {
         let host_addrs = vec![HostInterfaceAddr {
             ip: Ipv4Addr::new(10, 100, 0, 52),
             name: String::from("eth0"),
+            index: 1,
             subnet: Ipv4Cidr::from_netmask(Ipv4Addr::new(10, 100, 0, 52), Ipv4Addr::new(255, 255, 255, 0)),
         }];
 
