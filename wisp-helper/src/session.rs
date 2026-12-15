@@ -138,7 +138,7 @@ impl ActiveSession {
     fn start(spec: SessionSpec, notices: Arc<std::sync::Mutex<Vec<SessionNotice>>>, active_tuns: Arc<RwLock<BTreeSet<String>>>) -> Result<Self> {
         spec.validate()?;
         let excluded_tuns = active_tuns.read().map_or_else(|_| BTreeSet::new(), |guard| guard.clone());
-        let host_addrs = wireguard::RoutePlan::snapshot_host_ipv4_addrs(&excluded_tuns)?;
+        let host_addrs = wireguard::RoutePlan::list_host_ipv4_addrs(&excluded_tuns)?;
         wireguard::RoutePlan::check_allowed_ips_against_addrs(&spec.wireguard.allowed_ips, &host_addrs)?;
 
         let allowed_ips = spec.wireguard.allowed_ips.clone();
@@ -470,7 +470,7 @@ fn set_reconnecting_components(state: &StateStore, wstunnel_enabled: bool) {
 
 fn capture_network_snapshot(active_tuns: &RwLock<BTreeSet<String>>) -> NetworkSnapshot {
     let excluded = active_tuns.read().map_or_else(|_| BTreeSet::new(), |guard| guard.clone());
-    let addrs = wireguard::RoutePlan::snapshot_host_ipv4_addrs(&excluded).unwrap_or_default();
+    let addrs = wireguard::RoutePlan::list_host_ipv4_addrs(&excluded).unwrap_or_default();
     let default_gateway = wireguard::RoutePlan::default_gateway_key();
     NetworkSnapshot { addrs, default_gateway }
 }

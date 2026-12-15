@@ -140,9 +140,9 @@ impl<R: RouteTable> Drop for TunnelRoutes<R> {
 }
 
 impl RoutePlan {
-    /// Captures a sorted snapshot of local non-loopback IPv4 interface addresses, excluding interfaces in `exclude_ifaces`
-    pub(crate) fn snapshot_host_ipv4_addrs(exclude_ifaces: &BTreeSet<String>) -> Result<Vec<HostInterfaceAddr>> {
-        let mut addrs = list_host_ipv4_addrs()?;
+    /// Returns a sorted list of local non-loopback IPv4 interface addresses, excluding interfaces in `exclude_ifaces`
+    pub(crate) fn list_host_ipv4_addrs(exclude_ifaces: &BTreeSet<String>) -> Result<Vec<HostInterfaceAddr>> {
+        let mut addrs = query_host_ipv4_addrs()?;
         if !exclude_ifaces.is_empty() {
             addrs.retain(|addr| !exclude_ifaces.contains(&addr.name));
         }
@@ -325,7 +325,7 @@ fn push_unique(routes: &mut Vec<Ipv4Cidr>, cidr: Ipv4Cidr) {
 }
 
 #[cfg(unix)]
-fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
+fn query_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
     use std::ffi::CStr;
     use std::ptr;
 
@@ -371,7 +371,7 @@ fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
 }
 
 #[cfg(windows)]
-fn list_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
+fn query_host_ipv4_addrs() -> Result<Vec<HostInterfaceAddr>> {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
